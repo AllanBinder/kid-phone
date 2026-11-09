@@ -134,7 +134,7 @@ footer { color: var(--muted); font-size: 14px; text-align: center; margin-top: 2
     <div class="row hidden" id="r-key"><span>Changing numbers</span><span id="s-key">...</span></div>
     <div class="row hidden" id="r-secret"><span>Secret messages</span><span><span id="s-secret">...</span><a class="jump" href="#c-secret" id="l-secret">Settings</a></span></div>
     <div class="note hidden" id="old-login">This phone still uses the shared login from older software. Press <b>Run setup again</b> below to give it its own.</div>
-    <div class="note hidden" id="old-program">Your Twilio account still has the call program from older phone software. Press <b>Run setup again</b> below to update it (the phone then tells your child when nobody answers, in the phone's language).</div>
+    <div class="note hidden" id="old-program">Your Twilio account still has the call program from older phone software. Press <b>Run setup again</b> below to update it (the phone then tells your child when nobody answers, in the phone's language, and uses your ring time).</div>
   </section>
 
   <section class="card">
@@ -156,6 +156,11 @@ footer { color: var(--muted); font-size: 14px; text-align: center; margin-top: 2
     <p class="hint">When a call reaches this length the phone hangs up and says "Time's up". The child can press the button again to call back.</p>
     <button type="button" id="b-maxmin">Save</button>
     <p class="hint" id="maxmin-msg"></p>
+    <label for="ring">Ring time, in seconds</label>
+    <input id="ring" type="range" min="10" max="60" step="5" value="30" style="max-width: 320px">
+    <p class="hint"><b id="ring-val">30</b> seconds. How long the other phone rings before the phone gives up and says "They didn't answer the phone". Many phones send a call to voicemail after about 20 to 30 seconds, so set it a little shorter than that if your child keeps reaching your voicemail. Needs the Twilio call program from 0.8.2: after this update, press <b>Run setup again</b> once.</p>
+    <button type="button" id="b-ring">Save</button>
+    <p class="hint" id="ring-msg"></p>
   </section>
 
   <section class="card" id="c-emerg">
@@ -490,6 +495,7 @@ let pendingContacts = null; /* contacts waiting for the Auth Token ("numbers" mo
  * form is never reloaded over the edits. */
 let pendingRun = null;
 let mmDirty = false; /* call length edited, not saved yet */
+let ringDirty = false; /* ring time moved, not saved yet */
 let langDirty = false; /* voice language picked, not saved yet */
 let emDirty = false; /* emergency presses edited, not saved yet */
 let bedDirty = false, bedSig = null; /* bedtime edited, not saved yet / what the form was loaded from */
@@ -854,6 +860,9 @@ function render() {
   const mm = $("maxmin");
   if (set.max_call_minutes && document.activeElement !== mm && !mmDirty) mm.value = set.max_call_minutes;
   if (set.max_call_minutes_lo) { mm.min = set.max_call_minutes_lo; mm.max = set.max_call_minutes_hi; }
+  const rg = $("ring");
+  if (set.ring_seconds_lo) { rg.min = set.ring_seconds_lo; rg.max = set.ring_seconds_hi; }
+  if (set.ring_seconds && document.activeElement !== rg && !ringDirty) { rg.value = set.ring_seconds; $("ring-val").textContent = set.ring_seconds; }
   if (set.lang && !langDirty) $("lang").value = set.lang;
   const em = $("emtaps");
   if (set.emergency_taps !== undefined && document.activeElement !== em && !emDirty) em.value = set.emergency_taps ? set.emergency_taps : "";
@@ -1253,6 +1262,15 @@ $("b-maxmin").addEventListener("click", async () => {
   $("b-maxmin").disabled = false;
   $("maxmin-msg").textContent = r.ok ? "Saved." : (r.j.error || "Could not save. Try again.");
   if (r.ok) { mmDirty = false; kick(); }
+});
+
+$("ring").addEventListener("input", () => { ringDirty = true; $("ring-val").textContent = $("ring").value; $("ring-msg").textContent = ""; });
+$("b-ring").addEventListener("click", async () => {
+  $("b-ring").disabled = true;
+  const r = await api("/api/settings", {ring_seconds: Number($("ring").value)});
+  $("b-ring").disabled = false;
+  $("ring-msg").textContent = r.ok ? "Saved." : (r.j.error || "Could not save. Try again.");
+  if (r.ok) { ringDirty = false; kick(); }
 });
 
 /* ---------- emergency calls ---------- */

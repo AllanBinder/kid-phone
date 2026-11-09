@@ -14,6 +14,13 @@
 // The Dial action URL carries it on as ?lang=, since the action request does
 // not repeat the SIP headers. Missing or unknown = English.
 const LANG_HEADER = 'X-Kidphone-Lang';
+// Ring time: the phone sends the parent's setting (10 to 60 s) in
+// X-Kidphone-Ring (APP_SIP_RING_HEADER, APP_RING_S_LO/HI in
+// src/app_config.h). Older phones send none: 30 s, as before.
+const RING_HEADER = 'X-Kidphone-Ring';
+const RING_DEFAULT_S = 30;
+const RING_MIN_S = 10;
+const RING_MAX_S = 60;
 const LANGS = {
   en: {
     asset: '/no-answer.wav',
@@ -81,12 +88,22 @@ const NO_ANSWER_PAUSE_S = 4;
 function langOf(event) {
   let code = event.lang;
   if (!code) {
-    const want = ('SipHeader_' + LANG_HEADER).toLowerCase();
-    const key = Object.keys(event).find((k) => k.toLowerCase() === want);
-    code = key ? event[key] : '';
+    code = sipHeader(event, LANG_HEADER);
   }
   code = String(code || '').trim().toLowerCase();
   return Object.prototype.hasOwnProperty.call(LANGS, code) ? code : 'en';
+}
+
+function sipHeader(event, name) {
+  const want = ('SipHeader_' + name).toLowerCase();
+  const key = Object.keys(event).find((k) => k.toLowerCase() === want);
+  return key ? event[key] : '';
+}
+
+function ringOf(event) {
+  const n = parseInt(String(sipHeader(event, RING_HEADER) || ''), 10);
+  if (!Number.isFinite(n)) return RING_DEFAULT_S;
+  return Math.min(RING_MAX_S, Math.max(RING_MIN_S, n));
 }
 
 exports.handler = function (context, event, callback) {
@@ -129,7 +146,8 @@ exports.handler = function (context, event, callback) {
   const m = /^sip:(\+?\d+)@/.exec(event.To || '');
   const to = m ? m[1] : '';
   const allowed = (context.ALLOWED || '').split(',').map((s) => s.trim()).filter(Boolean);
-  console.log('kid_phone call', event.From, '->', to, lang);
+  const ring = ringOf(event);
+  console.log('kid_phone call', event.From, '->', to, lang, ring + 's');
   if (!to || !allowed.includes(to)) {
     // Only reachable when the phone and Twilio disagree about the contacts
     // (or someone else uses the login). Kept short: the phone follows it
@@ -142,7 +160,7 @@ exports.handler = function (context, event, callback) {
   // ringback in that media stream. Early media then a 200 OK lost all
   // audio after answer behind home NAT (2026-10-10).
   const action = base + '/voice' + (lang === 'en' ? '' : '?lang=' + lang);
-  const dial = twiml.dial({ callerId: context.CALLER_ID, timeout: 30, action: action, method: 'POST' });
+  const dial = twiml.dial({ callerId: context.CALLER_ID, timeout: ring, action: action, method: 'POST' });
   dial.number(to);
   return callback(null, twiml);
 };

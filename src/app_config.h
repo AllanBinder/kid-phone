@@ -202,6 +202,16 @@
 /* Give up on a call nobody answers: CANCEL after this long. */
 #define APP_SIP_RING_TIMEOUT_MS 90000
 
+/* How long Twilio rings the other phone before giving up and playing "They
+ * didn't answer the phone" (the <Dial timeout> in twilio/voice.js). The
+ * parent sets it on the setup page (NVS "ring_s"); a shorter time stops a
+ * call before the callee's voicemail picks up. Sent on every INVITE in
+ * APP_SIP_RING_HEADER; voice.js clamps it the same way. Keep the HI end well
+ * under APP_SIP_RING_TIMEOUT_MS. */
+#define APP_RING_S_DEFAULT      30
+#define APP_RING_S_LO           10
+#define APP_RING_S_HI           60
+
 /* Longest call, in minutes: the phone sends BYE and says "Time's up". The
  * parent sets it on the setup page (NVS "max_call_min"); out-of-range
  * values are refused there and replaced by the default on load. */
@@ -302,6 +312,9 @@
  * Twilio hands X- headers to the Function as event["SipHeader_<name>"]; must
  * match LANG_HEADER in twilio/voice.js. */
 #define APP_SIP_LANG_HEADER     "X-Kidphone-Lang"
+/* SIP header with the ring time in seconds (APP_RING_S_LO..HI) on every
+ * INVITE; must match RING_HEADER in twilio/voice.js. */
+#define APP_SIP_RING_HEADER     "X-Kidphone-Ring"
 /* What a full setup installs in Twilio (voice.js and its assets). Bump it
  * whenever twilio/voice.js or an asset changes: a phone whose stored value
  * (NVS tw_prog, 0 = set up before this marker existed) is lower shows "Run
@@ -312,8 +325,10 @@
  *      language (X-Kidphone-Lang header, no-answer-ca / no-answer-es assets)
  *   4  (2026-11-07, 0.8.0): French, Italian, Dutch, German, Vietnamese and
  *      Brazilian Portuguese (no-answer-fr ... no-answer-pt-br assets, say()
- *      lines in those languages) */
-#define APP_TW_PROGRAM_VERSION  4
+ *      lines in those languages)
+ *   5  (2026-11-09, 0.8.2): ring time from the X-Kidphone-Ring header
+ *      instead of a fixed 30 s <Dial timeout> */
+#define APP_TW_PROGRAM_VERSION  5
 
 /* ---------------------------------------------------------------------------
  * Secret messages: a recording from the handset mic, emailed by the phone

@@ -844,6 +844,8 @@ static void send_invite(void)
     sb_printf(&s, "User-Agent: " APP_SIP_USER_AGENT "\r\n");
     /* The Twilio Function speaks its no-answer sentence in this language. */
     sb_printf(&s, APP_SIP_LANG_HEADER ": %s\r\n", prompt_lang_code(prompt_lang()));
+    /* ...and rings the other phone this many seconds (call program 5+). */
+    sb_printf(&s, APP_SIP_RING_HEADER ": %u\r\n", (unsigned)config_ring_seconds());
     sb_printf(&s, "Content-Type: application/sdp\r\n");
     sb_printf(&s, "Content-Length: %u\r\n\r\n%s", (unsigned)strlen(sdp), sdp);
     if (s.overflow) {

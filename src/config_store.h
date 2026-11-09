@@ -50,6 +50,8 @@
  *                              2 = Spanish, 3 = French, 4 = Italian, 5 = Dutch, 6 = German,
  *                              7 = Vietnamese, 8 = Brazilian Portuguese); missing = English
  *                              (0 is erased, not written)
+ *   ring_s                     u8, seconds Twilio rings the other phone (APP_RING_S_LO..HI);
+ *                              missing = APP_RING_S_DEFAULT (the default is erased, not written)
  *   emerg_taps                 u8, quick presses of one button that call past bedtime and the
  *                              schedule (APP_EMERGENCY_TAPS_LO..HI); missing = off (0 is erased)
  * Every secret key is optional: a phone set up before 0.6.0 has none, and
@@ -184,6 +186,7 @@ typedef struct {
     cfg_secret_t secret;
     uint8_t lang;          /* prompt_lang_t, PROMPT_LANG_EN if missing or unknown */
     uint8_t emerg_taps;    /* emergency override presses, 0 = off */
+    uint8_t ring_s;        /* APP_RING_S_LO..APP_RING_S_HI */
 } app_cfg_t;
 
 /* Init NVS flash, load the namespace, seed from secrets.h if present and
@@ -268,6 +271,11 @@ esp_err_t config_set_max_call_minutes(unsigned minutes);
  * prompt_set_lang(). */
 uint8_t config_lang(void);
 esp_err_t config_set_lang(uint8_t lang);
+
+/* Seconds Twilio rings the other phone before "They didn't answer", and
+ * setting it (ESP_ERR_INVALID_ARG outside APP_RING_S_LO..APP_RING_S_HI). */
+uint8_t config_ring_seconds(void);
+esp_err_t config_set_ring_seconds(unsigned seconds);
 
 /* Presses of one button, each within APP_EMERGENCY_GAP_MS of the last, that
  * call that person even at bedtime or outside their hours (0 = off), and

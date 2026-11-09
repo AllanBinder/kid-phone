@@ -105,3 +105,22 @@ patch the UAC driver to log per-packet isoc OUT status.
   drives both short reads and the exact-length checks (`expect_num_bytes`). A 64-byte
   device read gets a short 18-byte reply, so that check must be relaxed too. Medium
   effort; do it only if the 16b session turns out to have been audible.
+
+## 2026-11-09 13:10: Cody's follow-up tests (Discord #help)
+
+- 16-bit session (276-byte profile) was silent too.
+- Local IDF patch `ENUM_SHORT_DESC_REQ_LEN` 8 -> 9 in `components/usb/enum.c`: the POP
+  Phone gave the ESP32 the 276-byte profile on 3 of 3 plug-ins, the driver sent
+  `Set EP 3 frequency 48000`, and mic volume/mute controls started working. The earpiece
+  was still silent. So the 8-byte short read is what triggers the 226-byte profile, but
+  the profile is not the fix.
+- HID opened (SET_IDLE, report descriptor, interrupt IN on 0x82): reports arrive
+  (call button = Play/Pause), earpiece still silent.
+- All troubleshooting toggles on the 276 profile, and a separate board supply: no change.
+- Conclusion: control, mic and HID all work; only the isochronous OUT to the earpiece
+  fails.
+- Playback_Capture.pcapng (6 KB, 78 packets): same enumeration as before, SET_CUR SF
+  48000 to EP 3 at 1.21 s, capture ends at 1.52 s. Still no isochronous packets and no
+  speaker SET_INTERFACE to alt 1/2, so it doesn't show Windows actually playing.
+- Cody bought a cheaper handset similar to the guide's and it works with the original
+  build, so he is unblocked. The POP Phone stays open as a low-priority curiosity.

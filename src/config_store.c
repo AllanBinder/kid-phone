@@ -254,6 +254,7 @@ static void load(void)
     mbedtls_platform_zeroize(s_wifi, sizeof(s_wifi));
     s_nwifi = 0;
     s_cfg.max_call_min = APP_CALL_MAX_MIN_DEFAULT;
+    s_cfg.ring_s = APP_RING_S_DEFAULT;
     s_cfg.bedtime.start_min = APP_BEDTIME_START_DEFAULT;
     s_cfg.bedtime.end_min = APP_BEDTIME_END_DEFAULT;
     pins_defaults(&s_cfg.pins);
@@ -309,6 +310,10 @@ static void load(void)
     uint16_t mc = 0;
     if (nvs_get_u16(h, "max_call_min", &mc) == ESP_OK && mc >= APP_CALL_MAX_MIN_LO && mc <= APP_CALL_MAX_MIN_HI) {
         s_cfg.max_call_min = mc;
+    }
+    uint8_t rs = 0;
+    if (nvs_get_u8(h, "ring_s", &rs) == ESP_OK && rs >= APP_RING_S_LO && rs <= APP_RING_S_HI) {
+        s_cfg.ring_s = rs;
     }
     /* Bedtime: every key optional (firmware before 0.4.0 wrote none). */
     uint8_t bon = 0;
@@ -873,6 +878,41 @@ esp_err_t config_set_max_call_minutes(unsigned minutes)
     return err;
 }
 
+uint8_t config_ring_seconds(void)
+{
+    lock();
+    uint8_t r = s_cfg.ring_s;
+    unlock();
+    return r;
+}
+
+esp_err_t config_set_ring_seconds(unsigned seconds)
+{
+    if (seconds < APP_RING_S_LO || seconds > APP_RING_S_HI) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    lock();
+    err = seconds == APP_RING_S_DEFAULT ? erase_key(h, "ring_s") : nvs_set_u8(h, "ring_s", (uint8_t)seconds);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    if (err == ESP_OK) {
+        s_cfg.ring_s = (uint8_t)seconds;
+    }
+    s_gen++;
+    unlock();
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "saving the ring time failed: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
 uint8_t config_lang(void)
 {
     lock();
@@ -1143,6 +1183,7 @@ esp_err_t config_factory_reset(void)
     mbedtls_platform_zeroize(s_wifi, sizeof(s_wifi));
     s_nwifi = 0;
     s_cfg.max_call_min = APP_CALL_MAX_MIN_DEFAULT;
+    s_cfg.ring_s = APP_RING_S_DEFAULT;
     s_cfg.bedtime.start_min = APP_BEDTIME_START_DEFAULT;
     s_cfg.bedtime.end_min = APP_BEDTIME_END_DEFAULT;
     pins_defaults(&s_cfg.pins);

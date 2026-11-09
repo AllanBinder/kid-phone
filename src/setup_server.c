@@ -359,6 +359,9 @@ static esp_err_t h_status(httpd_req_t *req)
     cJSON_AddNumberToObject(set, "max_call_minutes", c->max_call_min);
     cJSON_AddNumberToObject(set, "max_call_minutes_lo", APP_CALL_MAX_MIN_LO);
     cJSON_AddNumberToObject(set, "max_call_minutes_hi", APP_CALL_MAX_MIN_HI);
+    cJSON_AddNumberToObject(set, "ring_seconds", c->ring_s);
+    cJSON_AddNumberToObject(set, "ring_seconds_lo", APP_RING_S_LO);
+    cJSON_AddNumberToObject(set, "ring_seconds_hi", APP_RING_S_HI);
     cJSON_AddStringToObject(set, "lang", prompt_lang_code((prompt_lang_t)c->lang));
     cJSON_AddNumberToObject(set, "emergency_taps", c->emerg_taps);
     cJSON_AddNumberToObject(set, "emergency_taps_lo", APP_EMERGENCY_TAPS_LO);
@@ -822,8 +825,8 @@ static esp_err_t h_contacts(httpd_req_t *req)
     return send_msg(req, "200 OK", true, "Saved.");
 }
 
-/* POST /api/settings {max_call_minutes, lang, emergency_taps}: phone-only
- * settings, no Twilio. Any field may be left out; all are checked before any
+/* POST /api/settings {max_call_minutes, lang, emergency_taps, ring_seconds}:
+ * phone-only settings, no Twilio (the ring time travels in each INVITE). Any field may be left out; all are checked before any
  * is saved. emergency_taps 0 or null = off. */
 static esp_err_t h_settings(httpd_req_t *req)
 {
@@ -837,19 +840,26 @@ static esp_err_t h_settings(httpd_req_t *req)
     const cJSON *v = cJSON_GetObjectItem(j, "max_call_minutes");
     const cJSON *l = cJSON_GetObjectItem(j, "lang");
     const cJSON *e = cJSON_GetObjectItem(j, "emergency_taps");
+    const cJSON *rg = cJSON_GetObjectItem(j, "ring_seconds");
+    const double rs = cJSON_IsNumber(rg) ? rg->valuedouble : 0;
     bool num = cJSON_IsNumber(v);
     double m = num ? v->valuedouble : 0;
     prompt_lang_t lang = cJSON_IsString(l) ? prompt_lang_from_code(l->valuestring) : PROMPT_LANG_COUNT;
     const bool e_ok = cJSON_IsNull(e) || cJSON_IsNumber(e);
     const double et = cJSON_IsNumber(e) ? e->valuedouble : 0;
     cJSON_Delete(j);
-    if (!v && !l && !e) {
+    if (!v && !l && !e && !rg) {
         return send_msg(req, "400 Bad Request", false, "Nothing to save.");
     }
     if (v && (!num || m != (double)(int)m || m < APP_CALL_MAX_MIN_LO || m > APP_CALL_MAX_MIN_HI)) {
         char e[80];
         snprintf(e, sizeof(e), "Pick a call length from %d to %d minutes.", APP_CALL_MAX_MIN_LO, APP_CALL_MAX_MIN_HI);
         return send_msg(req, "400 Bad Request", false, e);
+    }
+    if (rg && (!cJSON_IsNumber(rg) || rs != (double)(int)rs || rs < APP_RING_S_LO || rs > APP_RING_S_HI)) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "Pick a ring time from %d to %d seconds.", APP_RING_S_LO, APP_RING_S_HI);
+        return send_msg(req, "400 Bad Request", false, msg);
     }
     if (l && lang == PROMPT_LANG_COUNT) {
         return send_msg(req, "400 Bad Request", false, "Pick English, Catalan or Spanish.");
@@ -866,6 +876,12 @@ static esp_err_t h_settings(httpd_req_t *req)
             return send_msg(req, "500 Internal Server Error", false, "Could not save. Try again.");
         }
         ESP_LOGI(TAG, "max call length set to %d min from the web page", (int)m);
+    }
+    if (rg) {
+        if (config_set_ring_seconds((unsigned)rs) != ESP_OK) {
+            return send_msg(req, "500 Internal Server Error", false, "Could not save. Try again.");
+        }
+        ESP_LOGI(TAG, "ring time set to %d s from the web page", (int)rs);
     }
     if (l) {
         if (config_set_lang((uint8_t)lang) != ESP_OK) {
