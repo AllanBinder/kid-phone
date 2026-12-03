@@ -45,6 +45,11 @@ static void led_task(void *arg)
         if (atomic_load(&s_reset_warn)) {
             bool fast = (ms / 150) % 2 == 0;
             set(fast ? 1.0f : 0.0f, fast ? 0.45f : 0.0f, 0.0f);
+        } else if (sip_incoming_ringing()) {
+            /* An incoming call: quick white flashes, unlike the slow in-call
+             * pulse, so a parent across the room sees it ringing. */
+            const bool flash = (ms % 400) < 120;
+            set(flash ? 1.0f : 0.0f, flash ? 1.0f : 0.0f, flash ? 1.0f : 0.0f);
         } else if (sip_call_state() != CALL_IDLE) {
             set(pulse, pulse, pulse);
         } else if (!wifi_is_connected()) {

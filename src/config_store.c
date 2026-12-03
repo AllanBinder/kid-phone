@@ -123,19 +123,40 @@ static void load_sched(nvs_handle_t h, int idx, cfg_schedule_t *out)
     }
 }
 
+/* The ringer pin is its own key (ring_gpio), beside the pins blob, so blobs
+ * from before it load unchanged. A saved ringer that no longer fits the
+ * buttons and lights is dropped on its own; the wiring stays. */
+static void load_ringer(nvs_handle_t h, cfg_pins_t *p)
+{
+    int8_t rg = -1;
+    p->ringer = -1;
+    if (nvs_get_i8(h, "ring_gpio", &rg) != ESP_OK || rg < 0) {
+        return;
+    }
+    p->ringer = rg;
+    char why[96];
+    if (pins_validate(p, why, sizeof(why))) {
+        ESP_LOGW(TAG, "saved ringer pin not usable (%s): no ringer", why);
+        p->ringer = -1;
+    }
+}
+
 static void load_pins(nvs_handle_t h, cfg_pins_t *out)
 {
     pins_defaults(out);
     pins_blob_t b;
     size_t n = sizeof(b);
     if (nvs_get_blob(h, "pins", &b, &n) != ESP_OK) {
-        return; /* never saved: the 0.4.x wiring */
+        load_ringer(h, out); /* never saved: the 0.4.x wiring */
+        return;
     }
     cfg_pins_t p;
     memset(&p, 0, sizeof(p));
+    p.ringer = -1;
     if (n != sizeof(b) || b.version != PINS_BLOB_VERSION || b.count > CFG_MAX_CONTACTS) {
         ESP_LOGW(TAG, "saved pins unreadable (version %u, %u bytes): using the default wiring", b.version,
                  (unsigned)n);
+        load_ringer(h, out);
         return;
     }
     p.count = b.count;
@@ -144,8 +165,10 @@ static void load_pins(nvs_handle_t h, cfg_pins_t *out)
     char why[96];
     if (pins_validate(&p, why, sizeof(why))) {
         ESP_LOGW(TAG, "saved pins not usable (%s): using the default wiring", why);
+        load_ringer(h, out);
         return;
     }
+    load_ringer(h, &p);
     *out = p;
 }
 
@@ -187,6 +210,26 @@ static esp_err_t save_contacts_locked(nvs_handle_t h)
         err |= sec ? nvs_set_u8(h, k, c->secret) : erase_key(h, k);
         snprintf(k, sizeof(k), "c%d_mail", i);
         err |= sec ? nvs_set_str(h, k, c->email) : erase_key(h, k);
+        /* Incoming calls: only a slot with a number can be called from. */
+        snprintf(k, sizeof(k), "c%d_in", i);
+        err |= c->incoming && c->number[0] ? nvs_set_u8(h, k, 1) : erase_key(h, k);
+    }
+    return err;
+}
+
+/* Write the extra incoming numbers packed from x0 and erase the slots after
+ * them (caller holds the lock). */
+static esp_err_t save_incoming_extra_locked(nvs_handle_t h)
+{
+    esp_err_t err = ESP_OK;
+    for (int i = 0; i < CFG_MAX_INCOMING_EXTRA; i++) {
+        const cfg_incoming_extra_t *x = &s_cfg.incoming_extra[i];
+        const bool used = i < s_cfg.n_incoming_extra && x->number[0];
+        char k[12];
+        snprintf(k, sizeof(k), "x%d_name", i);
+        err |= used && x->name[0] ? nvs_set_str(h, k, x->name) : erase_key(h, k);
+        snprintf(k, sizeof(k), "x%d_num", i);
+        err |= used ? nvs_set_str(h, k, x->number) : erase_key(h, k);
     }
     return err;
 }
@@ -255,6 +298,7 @@ static void load(void)
     s_nwifi = 0;
     s_cfg.max_call_min = APP_CALL_MAX_MIN_DEFAULT;
     s_cfg.ring_s = APP_RING_S_DEFAULT;
+    s_cfg.ring_vol = APP_RING_VOLUME_DEFAULT;
     s_cfg.bedtime.start_min = APP_BEDTIME_START_DEFAULT;
     s_cfg.bedtime.end_min = APP_BEDTIME_END_DEFAULT;
     pins_defaults(&s_cfg.pins);
@@ -301,11 +345,37 @@ static void load(void)
         if (s_cfg.contacts[i].secret == CFG_SECRET_OFF) {
             s_cfg.contacts[i].email[0] = '\0';
         }
+        /* Missing (every phone before incoming calls) = no. */
+        uint8_t in = 0;
+        snprintf(k, sizeof(k), "c%d_in", i);
+        nvs_get_u8(h, k, &in);
+        s_cfg.contacts[i].incoming = in == 1 && s_cfg.contacts[i].number[0];
+    }
+    /* Extra incoming numbers; a gap (missing number) is skipped, so the list
+     * stays packed in RAM even if a write was cut short. */
+    for (int i = 0; i < CFG_MAX_INCOMING_EXTRA; i++) {
+        char k[12];
+        cfg_incoming_extra_t *x = &s_cfg.incoming_extra[s_cfg.n_incoming_extra];
+        snprintf(k, sizeof(k), "x%d_num", i);
+        get_str(h, k, x->number, sizeof(x->number));
+        snprintf(k, sizeof(k), "x%d_name", i);
+        get_str(h, k, x->name, sizeof(x->name));
+        if (x->number[0] == '+') {
+            s_cfg.n_incoming_extra++;
+        } else {
+            memset(x, 0, sizeof(*x));
+        }
     }
     get_str(h, "tw_key_sid", s_cfg.key_sid, sizeof(s_cfg.key_sid));
     get_str(h, "tw_key_sec", s_cfg.key_secret, sizeof(s_cfg.key_secret));
     get_str(h, "tw_svc", s_cfg.svc_sid, sizeof(s_cfg.svc_sid));
     get_str(h, "tw_env", s_cfg.env_sid, sizeof(s_cfg.env_sid));
+    get_str(h, "phone_key", s_cfg.phone_key, sizeof(s_cfg.phone_key));
+    /* A code that is not 4 to 8 digits (a cut write) counts as none. */
+    get_str(h, "in_code", s_cfg.caller_code, sizeof(s_cfg.caller_code));
+    if (!config_caller_code_valid(s_cfg.caller_code)) {
+        s_cfg.caller_code[0] = '\0';
+    }
     nvs_get_u8(h, "tw_prog", &s_cfg.call_program);
     uint16_t mc = 0;
     if (nvs_get_u16(h, "max_call_min", &mc) == ESP_OK && mc >= APP_CALL_MAX_MIN_LO && mc <= APP_CALL_MAX_MIN_HI) {
@@ -315,6 +385,13 @@ static void load(void)
     if (nvs_get_u8(h, "ring_s", &rs) == ESP_OK && rs >= APP_RING_S_LO && rs <= APP_RING_S_HI) {
         s_cfg.ring_s = rs;
     }
+    uint8_t rv = 0;
+    if (nvs_get_u8(h, "ring_vol", &rv) == ESP_OK && rv <= APP_RING_VOLUME_MAX) {
+        s_cfg.ring_vol = rv;
+    }
+    uint8_t routed = 0;
+    nvs_get_u8(h, "tw_in", &routed);
+    s_cfg.number_routed = routed == 1;
     /* Bedtime: every key optional (firmware before 0.4.0 wrote none). */
     uint8_t bon = 0;
     nvs_get_u8(h, "bed_on", &bon);
@@ -638,7 +715,16 @@ void config_store_init(void)
                      s_cfg.contacts[i].sched.enabled ? "on" : "off (always available)");
         }
     }
-    ESP_LOGI(TAG, "pins: %u button%s", s_cfg.pins.count, s_cfg.pins.count == 1 ? "" : "s");
+    ESP_LOGI(TAG, "pins: %u button%s, ringer %s", s_cfg.pins.count, s_cfg.pins.count == 1 ? "" : "s",
+             s_cfg.pins.ringer >= 0 ? "on a GPIO" : "none");
+    int nin = s_cfg.n_incoming_extra;
+    for (int i = 0; i < CFG_MAX_CONTACTS; i++) {
+        nin += s_cfg.contacts[i].incoming;
+    }
+    ESP_LOGI(TAG, "incoming calls: %s (%d number%s), Twilio number %s, phone key %s, caller code %s",
+             nin ? "on" : "off", nin, nin == 1 ? "" : "s",
+             s_cfg.number_routed ? "points at the call program" : "not routed",
+             s_cfg.phone_key[0] ? "stored" : "none (run setup again)", s_cfg.caller_code[0] ? "set" : "none");
     int nsec = 0;
     for (int i = 0; i < CFG_MAX_CONTACTS; i++) {
         nsec += s_cfg.contacts[i].secret != CFG_SECRET_OFF;
@@ -1063,6 +1149,7 @@ esp_err_t config_set_pins(const cfg_pins_t *pins, int *slot)
         }
     }
     err = nvs_set_blob(h, "pins", &b, sizeof(b));
+    err |= pins->ringer >= 0 ? nvs_set_i8(h, "ring_gpio", pins->ringer) : erase_key(h, "ring_gpio");
     if (err == ESP_OK) {
         err = nvs_commit(h);
     }
@@ -1159,6 +1246,233 @@ uint8_t config_slot_secret(int idx, char *email, size_t len)
     return m;
 }
 
+int config_get_incoming_extra(cfg_incoming_extra_t *out, int max)
+{
+    lock();
+    int n = s_cfg.n_incoming_extra < max ? s_cfg.n_incoming_extra : max;
+    if (n > 0) {
+        memcpy(out, s_cfg.incoming_extra, sizeof(cfg_incoming_extra_t) * (size_t)n);
+    }
+    unlock();
+    return n < 0 ? 0 : n;
+}
+
+esp_err_t config_set_incoming_extra(const cfg_incoming_extra_t *in, int n)
+{
+    if (n < 0 || n > CFG_MAX_INCOMING_EXTRA || (n && !in)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    lock();
+    memset(s_cfg.incoming_extra, 0, sizeof(s_cfg.incoming_extra));
+    s_cfg.n_incoming_extra = 0;
+    for (int i = 0; i < n; i++) {
+        if (in[i].number[0] != '+') {
+            continue; /* keep the list packed: an empty row is no row */
+        }
+        cfg_incoming_extra_t *x = &s_cfg.incoming_extra[s_cfg.n_incoming_extra++];
+        copy_str(x->name, sizeof(x->name), in[i].name);
+        copy_str(x->number, sizeof(x->number), in[i].number);
+    }
+    err = save_incoming_extra_locked(h);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    s_gen++;
+    unlock();
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "saving the incoming numbers failed: %s", esp_err_to_name(err));
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+bool config_caller_code_valid(const char *code)
+{
+    if (!code) {
+        return false;
+    }
+    size_t n = 0;
+    for (; code[n]; n++) {
+        if (code[n] < '0' || code[n] > '9' || n >= CFG_CALLER_CODE_MAX) {
+            return false;
+        }
+    }
+    return n == 0 || n >= CFG_CALLER_CODE_MIN;
+}
+
+void config_get_caller_code(char *out, size_t len)
+{
+    if (!out || !len) {
+        return;
+    }
+    lock();
+    strlcpy(out, s_cfg.caller_code, len);
+    unlock();
+}
+
+esp_err_t config_set_caller_code(const char *code)
+{
+    if (!config_caller_code_valid(code)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    lock();
+    copy_str(s_cfg.caller_code, sizeof(s_cfg.caller_code), code);
+    err = put_str(h, "in_code", s_cfg.caller_code);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    s_gen++;
+    unlock();
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "saving the caller code failed: %s", esp_err_to_name(err));
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+bool config_incoming_enabled(void)
+{
+    lock();
+    bool on = s_cfg.n_incoming_extra > 0;
+    for (int i = 0; i < CFG_MAX_CONTACTS && !on; i++) {
+        on = s_cfg.contacts[i].incoming && s_cfg.contacts[i].number[0];
+    }
+    unlock();
+    return on;
+}
+
+int config_ringer_gpio(void)
+{
+    lock();
+    int g = s_cfg.pins.ringer;
+    unlock();
+    return g;
+}
+
+uint8_t config_ring_volume(void)
+{
+    lock();
+    uint8_t v = s_cfg.ring_vol;
+    unlock();
+    return v;
+}
+
+esp_err_t config_set_ring_volume(unsigned volume)
+{
+    if (volume > APP_RING_VOLUME_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    lock();
+    err = volume == APP_RING_VOLUME_DEFAULT ? erase_key(h, "ring_vol") : nvs_set_u8(h, "ring_vol", (uint8_t)volume);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    if (err == ESP_OK) {
+        s_cfg.ring_vol = (uint8_t)volume;
+    }
+    s_gen++;
+    unlock();
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "saving the ring volume failed: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+bool config_number_routed(void)
+{
+    lock();
+    bool r = s_cfg.number_routed;
+    unlock();
+    return r;
+}
+
+esp_err_t config_set_number_routed(bool routed)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    lock();
+    err = routed ? nvs_set_u8(h, "tw_in", 1) : erase_key(h, "tw_in");
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    if (err == ESP_OK) {
+        s_cfg.number_routed = routed;
+    }
+    s_gen++;
+    unlock();
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "saving the number routing failed: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+esp_err_t config_set_phone_key(const char *key)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    lock();
+    copy_str(s_cfg.phone_key, sizeof(s_cfg.phone_key), key);
+    err = put_str(h, "phone_key", s_cfg.phone_key);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    s_gen++;
+    unlock();
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "saving the phone key failed: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+bool config_has_phone_key(void)
+{
+    lock();
+    bool r = s_cfg.phone_key[0] != '\0';
+    unlock();
+    return r;
+}
+
+bool config_phone_key_matches(const char *given, size_t len)
+{
+    /* Constant time over the stored key's length: the time a wrong guess
+     * takes says nothing about how many leading characters were right. The
+     * length itself is not secret (always 32). */
+    lock();
+    const size_t kl = strlen(s_cfg.phone_key);
+    uint8_t diff = kl == 0 || len != kl;
+    for (size_t i = 0; i < kl; i++) {
+        diff |= (uint8_t)(s_cfg.phone_key[i] ^ (i < len ? given[i] : 0));
+    }
+    unlock();
+    return diff == 0;
+}
+
 bool config_has_twilio_key(void)
 {
     lock();
@@ -1184,6 +1498,7 @@ esp_err_t config_factory_reset(void)
     s_nwifi = 0;
     s_cfg.max_call_min = APP_CALL_MAX_MIN_DEFAULT;
     s_cfg.ring_s = APP_RING_S_DEFAULT;
+    s_cfg.ring_vol = APP_RING_VOLUME_DEFAULT;
     s_cfg.bedtime.start_min = APP_BEDTIME_START_DEFAULT;
     s_cfg.bedtime.end_min = APP_BEDTIME_END_DEFAULT;
     pins_defaults(&s_cfg.pins);

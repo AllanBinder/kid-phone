@@ -408,6 +408,47 @@ static void emergency_tone(int16_t *out, size_t n, uint32_t rate)
     }
 }
 
+/*
+ * Incoming call ring in the earpiece: the ringer's warble (APP_RING_F1_HZ
+ * and APP_RING_F2_HZ, flipping every APP_RING_WARBLE_MS) in bursts of
+ * APP_RING_ON_MS every APP_RING_ON_MS + APP_RING_OFF_MS, soft (a handset
+ * may be at the child's ear). One oscillator carries on across the flips,
+ * so the warble has no phase clicks; bursts ramp like the cadence tones.
+ * E.ring_pos counts samples into the cadence (reset on the mode change).
+ */
+static void ring_tone(int16_t *out, size_t n, uint32_t rate)
+{
+    const uint32_t on = rate * APP_RING_ON_MS / 1000;
+    const uint32_t period = rate * (APP_RING_ON_MS + APP_RING_OFF_MS) / 1000;
+    const uint32_t flip = rate * APP_RING_WARBLE_MS / 1000;
+    uint32_t r = rate * APP_TONE_RAMP_MS / 1000;
+    if (r * 2 > on) {
+        r = on / 2;
+    }
+    const float two_pi = 6.28318530718f;
+    const float a = APP_RING_EARPIECE_AMPL * 32767.0f;
+    for (size_t i = 0; i < n; i++) {
+        float g = 0.0f;
+        if (E.ring_pos < on) {
+            g = 1.0f;
+            if (r && E.ring_pos < r) {
+                g = (float)E.ring_pos / r;
+            } else if (r && E.ring_pos >= on - r) {
+                g = (float)(on - E.ring_pos) / r;
+            }
+            const float f = (flip && (E.ring_pos / flip) % 2) ? (float)APP_RING_F2_HZ : (float)APP_RING_F1_HZ;
+            E.ph1 += two_pi * f / rate;
+            if (E.ph1 > two_pi) {
+                E.ph1 -= two_pi;
+            }
+        }
+        out[i] = (int16_t)(a * g * sinf(E.ph1));
+        if (++E.ring_pos >= period) {
+            E.ring_pos = 0;
+        }
+    }
+}
+
 /* Next block of the playing prompt. Past the end of the clip one more block
  * of silence flushes the interpolator, then the prompt is reported done. */
 static void prompt_block(int16_t *out, size_t out_n)
@@ -448,7 +489,7 @@ static void prompt_stop(const char *why)
 static bool is_tone_mode(app_mode_t m)
 {
     return m == MODE_C_DIAL_TONE || m == MODE_RINGBACK || m == MODE_SETUP_NEEDED || m == MODE_BUSY ||
-           m == MODE_NO_WIFI || m == MODE_BEEP || m == MODE_EMERGENCY;
+           m == MODE_NO_WIFI || m == MODE_BEEP || m == MODE_EMERGENCY || m == MODE_RING;
 }
 
 /* Secret message recording: everything the mic ring holds goes to the
@@ -536,6 +577,9 @@ static void render_block(app_mode_t mode, size_t out_n)
         break;
     case MODE_EMERGENCY:
         emergency_tone(s_blk_out, out_n, E.spk.rate);
+        break;
+    case MODE_RING:
+        ring_tone(s_blk_out, out_n, E.spk.rate);
         break;
     case MODE_CALL:
         if (E.tel_ok) {
@@ -658,7 +702,7 @@ static void audio_task(void *arg)
             }
 
             if (prompt_active() && mode != MODE_PROMPT) {
-                prompt_stop(mode == MODE_EMERGENCY ? "emergency tone" : "call");
+                prompt_stop(mode == MODE_EMERGENCY ? "emergency tone" : mode == MODE_RING ? "incoming call" : "call");
             } else if (prompt_active() && (!E.have_spk || !E.prompt_ok)) {
                 prompt_stop(E.have_spk ? "earpiece rate" : "no earpiece");
             }

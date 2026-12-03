@@ -22,7 +22,16 @@ static void leds_task(void *arg)
     while (1) {
         const int64_t ms = esp_timer_get_time() / 1000;
         const bool blink_on = (ms / APP_CONTACT_LED_BLINK_MS) % 2 == 0;
+        const bool ring_on = (ms / APP_CONTACT_LED_RING_BLINK_MS) % 2 == 0;
         const int calling = sip_call_contact_index();
+        /* An incoming call rings: the caller's light blinks fast and the
+         * others are off, so the child sees which button answers. A number
+         * from the extra list (no button of its own, any button answers)
+         * blinks them all. */
+        int ring_slot = -2;
+        if (sip_incoming_ringing() && !sip_incoming_caller(&ring_slot, NULL, 0)) {
+            ring_slot = -2;
+        }
         /* No WiFi or not set up: the phone cannot call anyone, so every light
          * is off (a press then says why). */
         const bool can_call = wifi_is_connected() && config_is_provisioned();
@@ -35,12 +44,15 @@ static void leds_task(void *arg)
          * light is skipped, it calls all the same. */
         cfg_pins_t pins;
         pins_applied(&pins);
+        const bool ring_all = ring_slot == -1 || ring_slot >= pins.count;
         for (int i = 0; i < pins.count && i < CFG_MAX_CONTACTS; i++) {
             if (pins.lamp[i] < 0) {
                 continue;
             }
             bool on;
-            if (i == calling || i == recording) {
+            if (ring_slot != -2) {
+                on = (ring_all || i == ring_slot) && ring_on;
+            } else if (i == calling || i == recording) {
                 on = blink_on;
             } else if (config_slot_secret(i, NULL, 0) == CFG_SECRET_DEDICATED) {
                 /* A secret button: on whenever a press would record. */

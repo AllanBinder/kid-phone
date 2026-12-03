@@ -5,6 +5,7 @@
  *   green          ready to call
  *   red blinking   no WiFi
  *   white pulse    in a call (calling, ringing, talking)
+ *   white flashes  an incoming call is ringing
  *   amber blinking BOOT button held long enough for a factory reset warning
  */
 #pragma once

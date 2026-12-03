@@ -54,6 +54,26 @@
  *                              missing = APP_RING_S_DEFAULT (the default is erased, not written)
  *   emerg_taps                 u8, quick presses of one button that call past bedtime and the
  *                              schedule (APP_EMERGENCY_TAPS_LO..HI); missing = off (0 is erased)
+ *   c0_in..c23_in              u8, 1 = this contact's number may call the phone (incoming
+ *                              calls); missing = no. Erased when off or the slot has no number
+ *   x0_name..x7_name,          up to CFG_MAX_INCOMING_EXTRA more numbers that may call the
+ *   x0_num..x7_num             phone but have no button, packed from x0; missing = none
+ *   in_code                    4 to 8 digits a listed caller must type before the phone rings
+ *                              (Function variable CALLER_CODE, caller ID can be faked); missing
+ *                              = no code. Erased when empty, saved with the numbers
+ *   ring_gpio                  i8, GPIO of the ringer speaker (same pool as buttons and
+ *                              lights, never one of theirs); missing = no ringer (-1 is erased)
+ *   ring_vol                   u8, ringer volume 0..100; missing = APP_RING_VOLUME_DEFAULT
+ *                              (the default is erased, not written)
+ *   tw_in                      u8, 1 = the last full setup pointed the Twilio number's voice URL
+ *                              at the call program (incoming calls can reach the phone);
+ *                              missing = no (older firmware, or the number is used elsewhere)
+ *   phone_key                  32 random characters a full setup also gives the call program
+ *                              (Function variable PHONE_KEY); every incoming INVITE must carry
+ *                              it in X-Kidphone-Key. Never logged, never sent to the page.
+ *                              Missing = every incoming call is refused (run setup again)
+ * Incoming calls are off until the parent ticks a contact or adds an extra
+ * number, so a phone set up before them behaves as before.
  * Every secret key is optional: a phone set up before 0.6.0 has none, and
  * missing keys mean the feature is off. Empty values are erased, not written
  * (24 slots of empty keys would fill the small NVS partition).
@@ -76,6 +96,20 @@
 #define CFG_MAX_CONTACTS APP_NUM_ASSIGNABLE
 #define CFG_MAX_WINDOWS  4
 #define CFG_MAX_WIFI     5
+/* Numbers that may call the phone without having a button. */
+#define CFG_MAX_INCOMING_EXTRA 8
+/* Length of the optional code listed callers type before the phone rings. */
+#define CFG_CALLER_CODE_MIN 4
+#define CFG_CALLER_CODE_MAX 8
+
+/* Ringer volume bounds and default (percent). Fallbacks until app_config.h
+ * carries them. */
+#ifndef APP_RING_VOLUME_DEFAULT
+#define APP_RING_VOLUME_DEFAULT 60
+#endif
+#ifndef APP_RING_VOLUME_MAX
+#define APP_RING_VOLUME_MAX 100
+#endif
 
 /* One saved WiFi network. ssid is raw bytes (UTF-8, 1..32), pass is empty
  * (open network) or the WPA passphrase. */
@@ -131,7 +165,15 @@ typedef struct {
     cfg_schedule_t sched;
     uint8_t secret;  /* CFG_SECRET_*; not off only with an email */
     char email[64];  /* where this slot's secrets go; "" with secret off */
+    bool incoming;   /* this contact's number may call the phone (default false; only with a number) */
 } cfg_contact_t;
+
+/* A number that may call the phone but has no button (the parent's list of
+ * "other people who may call"). */
+typedef struct {
+    char name[32];
+    char number[20]; /* E.164 */
+} cfg_incoming_extra_t;
 
 /* Secret messages, phone-wide: the parent's own mail account and the limits.
  * configured = host, user and password all set (config_secret_opts). */
@@ -156,13 +198,17 @@ typedef struct {
     uint16_t max_s;
 } cfg_secret_opts_t;
 
-/* Which GPIO is each button and its light. Buttons fill slots 0..count-1
- * (slot i = button i = contact i); lamp[i] = -1 for a button with no light.
- * Every pin is in APP_ASSIGNABLE_GPIOS and used once (pins_validate). */
+/* Which GPIO is each button and its light, and the ringer speaker. Buttons
+ * fill slots 0..count-1 (slot i = button i = contact i); lamp[i] = -1 for a
+ * button with no light. Every pin is in APP_ASSIGNABLE_GPIOS and used once
+ * (pins_validate), the ringer included, so it can never fight a button or a
+ * light. The ringer is kept beside the blob (NVS ring_gpio), so pins blobs
+ * saved before it load unchanged. */
 typedef struct {
     uint8_t count;                    /* 1..CFG_MAX_CONTACTS buttons */
     int8_t button[CFG_MAX_CONTACTS];  /* GPIO, -1 from count on */
     int8_t lamp[CFG_MAX_CONTACTS];    /* GPIO or -1 (no light) */
+    int8_t ringer;                    /* ringer speaker GPIO, -1 = none (default) */
 } cfg_pins_t;
 
 typedef struct {
@@ -187,6 +233,12 @@ typedef struct {
     uint8_t lang;          /* prompt_lang_t, PROMPT_LANG_EN if missing or unknown */
     uint8_t emerg_taps;    /* emergency override presses, 0 = off */
     uint8_t ring_s;        /* APP_RING_S_LO..APP_RING_S_HI */
+    cfg_incoming_extra_t incoming_extra[CFG_MAX_INCOMING_EXTRA]; /* packed from 0 */
+    uint8_t n_incoming_extra;
+    uint8_t ring_vol;      /* 0..APP_RING_VOLUME_MAX */
+    bool number_routed;    /* tw_in: the Twilio number's voice URL is the call program */
+    char phone_key[33];    /* shared with the call program (PHONE_KEY), "" = none */
+    char caller_code[CFG_CALLER_CODE_MAX + 1]; /* in_code: digits callers must type, "" = none */
 } app_cfg_t;
 
 /* Init NVS flash, load the namespace, seed from secrets.h if present and
@@ -245,9 +297,10 @@ esp_err_t config_set_twilio(const char *account_sid, const char *sip_domain, con
  * setup run that stops later cannot leave the phone with a stale password. */
 esp_err_t config_set_sip_login(const char *sip_user, const char *sip_pass);
 
-/* Save CFG_MAX_CONTACTS contact slots (names, numbers, schedules) without
- * touching the Twilio account. The caller makes sure the set of numbers
- * still matches what Twilio allows (ALLOWED). */
+/* Save CFG_MAX_CONTACTS contact slots (names, numbers, schedules, secret
+ * modes, incoming flags) without touching the Twilio account. The caller
+ * makes sure the set of numbers still matches what Twilio allows (ALLOWED)
+ * and the incoming ones what it lets through (INCOMING). */
 esp_err_t config_set_contacts(const cfg_contact_t *contacts);
 
 /* Persist the restricted Twilio key and the service / environment it
@@ -277,6 +330,48 @@ esp_err_t config_set_lang(uint8_t lang);
 uint8_t config_ring_seconds(void);
 esp_err_t config_set_ring_seconds(unsigned seconds);
 
+/* Incoming calls. The numbers that may call the phone without a button,
+ * packed from 0 (returns the count), and saving them (n 0..
+ * CFG_MAX_INCOMING_EXTRA, numbers E.164; the caller validates and makes sure
+ * Twilio's INCOMING_EXTRA list matches, like config_set_contacts). */
+int config_get_incoming_extra(cfg_incoming_extra_t *out, int max);
+esp_err_t config_set_incoming_extra(const cfg_incoming_extra_t *in, int n);
+
+/* The code a listed caller must type on their keypad before the phone
+ * rings ("" = no code), and saving it ("" erases it; ESP_ERR_INVALID_ARG
+ * unless config_caller_code_valid). Like config_set_incoming_extra, the
+ * caller makes sure Twilio's CALLER_CODE matches first. Never logged. */
+void config_get_caller_code(char *out, size_t len);
+esp_err_t config_set_caller_code(const char *code);
+/* "" or CFG_CALLER_CODE_MIN..CFG_CALLER_CODE_MAX digits. */
+bool config_caller_code_valid(const char *code);
+
+/* True if anyone may call the phone: a contact with incoming on and a
+ * number, or any extra number. Off (false) until the parent sets one. */
+bool config_incoming_enabled(void);
+
+/* Ringer speaker pin (-1 = none, the default). It is part of cfg_pins_t and
+ * saved with config_set_pins. */
+int config_ringer_gpio(void);
+
+/* Ringer volume 0..APP_RING_VOLUME_MAX (default APP_RING_VOLUME_DEFAULT), and
+ * setting it (ESP_ERR_INVALID_ARG above the max). */
+uint8_t config_ring_volume(void);
+esp_err_t config_set_ring_volume(unsigned volume);
+
+/* Whether the last full setup pointed the Twilio number at the call program
+ * (incoming calls can reach the phone), and recording it. */
+bool config_number_routed(void);
+esp_err_t config_set_number_routed(bool routed);
+
+/* The key incoming INVITEs must carry (shared with the call program as
+ * PHONE_KEY), saved by a full setup; "" erases it. config_phone_key_matches
+ * compares in constant time and is false when no key is stored, so the key
+ * itself never has to leave the store. */
+esp_err_t config_set_phone_key(const char *key);
+bool config_has_phone_key(void);
+bool config_phone_key_matches(const char *given, size_t len);
+
 /* Presses of one button, each within APP_EMERGENCY_GAP_MS of the last, that
  * call that person even at bedtime or outside their hours (0 = off), and
  * setting it (ESP_ERR_INVALID_ARG unless 0 or APP_EMERGENCY_TAPS_LO..HI). */
@@ -288,8 +383,8 @@ esp_err_t config_set_emergency_taps(unsigned taps);
 void config_get_bedtime(cfg_bedtime_t *out);
 esp_err_t config_set_bedtime(const cfg_bedtime_t *b);
 
-/* The button and light pins (defaults if none saved), and saving them. The
- * caller validates first (pins_validate). ESP_ERR_INVALID_STATE (nothing
+/* The button, light and ringer pins (defaults if none saved), and saving
+ * them. The caller validates first (pins_validate). ESP_ERR_INVALID_STATE (nothing
  * saved) if a slot that would lose its button still has a number (its
  * contact would be unreachable but still allowed in Twilio) or a secret
  * mode. *slot (may be NULL) is then that slot. */
@@ -315,6 +410,6 @@ esp_err_t config_set_secret(const cfg_secret_t *s, bool keep_pass);
 uint8_t config_slot_secret(int idx, char *email, size_t len);
 
 /* Erase the whole namespace (all WiFi networks, Twilio, Twilio key, contacts, call length, bedtime,
- * pins, secret messages).
+ * pins, secret messages, incoming calls and the ringer).
  * Caller reboots. */
 esp_err_t config_factory_reset(void);

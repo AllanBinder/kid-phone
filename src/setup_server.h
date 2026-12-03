@@ -4,7 +4,9 @@
  *
  *   GET  /                 the setup page (one self-contained HTML file in flash)
  *   GET  /api/status       WiFi, Twilio, contacts with availability, clock,
- *                          handset, call and setup progress (JSON)
+ *                          handset, incoming calls (with the registration),
+ *                          call (with any incoming caller) and setup
+ *                          progress (JSON)
  *   POST /api/provision    {account_sid, auth_token, contacts}: Twilio setup;
  *                          only the numbers if the phone is already set up
  *   POST /api/contacts     {contacts}: names, button order and schedules, no
@@ -16,7 +18,9 @@
  *                          hourly_cap, bedtime_ok}: secret message email and
  *                          limits; an empty smtp_pass keeps the saved one
  *   POST /api/secret/test  {}: send a test email to the login's own address
- *   POST /api/hangup       hang up
+ *   POST /api/ringer/test  {}: ring the ringer speaker for about 3 s (409
+ *                          during a call or with no ringer pin)
+ *   POST /api/hangup       hang up, or decline a call ringing here
  *   POST /api/factory_reset {confirm: "RESET"}: erase all settings, reboot
  *                          into setup (400 unless confirm is exactly RESET)
  *   GET  /api/wifi         current network (ssid, rssi, ip, state) and the

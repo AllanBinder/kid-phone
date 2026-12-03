@@ -11,6 +11,11 @@
  *                             busy tone, if it is bedtime, the slot is empty
  *                             or the contact is outside their available hours)
  *   in a call, press any      hang up (CANCEL while ringing, BYE when answered)
+ *   an incoming call rings    only the caller's own button answers (a number
+ *                             from the extra incoming list has no button: any
+ *                             button answers); the other buttons do nothing.
+ *                             Presses within APP_ANSWER_GUARD_MS of the answer
+ *                             are ignored, then any press hangs up as above.
  *   while a prompt plays, and APP_PRESS_COOLDOWN_MS after a call ends or
  *   fails, presses are ignored (button mashing)
  * A contact button acts once, on the press edge. Holding it does nothing
@@ -54,6 +59,7 @@
 #include "modes.h"
 #include "pins.h"
 #include "prompts.h"
+#include "ringer.h"
 #include "rtp.h"
 #include "schedule.h"
 #include "secret.h"
@@ -104,6 +110,11 @@ bool app_emergency_last(int *slot, int64_t *ago_ms)
 app_mode_t app_mode_get(void)
 {
     call_state_t cs = sip_call_state();
+    if (cs == CALL_INCOMING) {
+        /* Ringing: a soft ring in the earpiece (the speaker ringer has its
+         * own task). Answered and waiting for the ACK: already the call. */
+        return sip_incoming_ringing() ? MODE_RING : MODE_CALL;
+    }
     if (cs == CALL_RINGING && !rtp_media_received()) {
         return MODE_RINGBACK; /* Twilio sends 180 with no media: ring locally */
     }
@@ -164,13 +175,14 @@ const char *app_mode_name(app_mode_t m)
     case MODE_BEEP: return "secret message beep";
     case MODE_SECRET: return "secret message recording (mic -> PSRAM)";
     case MODE_EMERGENCY: return "emergency tone (C5 E5 G5 C6, twice)";
+    case MODE_RING: return "incoming call ring (soft warble, 2 s on / 4 s off)";
     default: return "?";
     }
 }
 
 const char *app_mode_short(app_mode_t m)
 {
-    static const char *k[] = {"A", "B", "C", "D", "CALL", "RING", "SETUP", "BUSY", "NOWIFI", "PROMPT", "BEEP", "SECRET", "EMERG"};
+    static const char *k[] = {"A", "B", "C", "D", "CALL", "RING", "SETUP", "BUSY", "NOWIFI", "PROMPT", "BEEP", "SECRET", "EMERG", "INRING"};
     _Static_assert(sizeof(k) / sizeof(k[0]) == MODE_COUNT, "mode names out of sync");
     return (unsigned)m < MODE_COUNT ? k[m] : "?";
 }
@@ -234,7 +246,10 @@ static void check_call_result(uint32_t *seen)
     sip_last_result(&r);
     atomic_store(&s_cooldown_until_ms, now_ms() + APP_PRESS_COOLDOWN_MS);
     prompt_id_t p = prompt_for_result(&r);
-    bool busy = r.failed || strcmp(r.kind, "unreachable") == 0;
+    /* An incoming call is never the phone failing to call: no busy tone,
+     * and the only prompt is "Time's up" at the call length limit (sip.c
+     * gives incoming calls no other kind that maps to a prompt). */
+    bool busy = !r.incoming && (r.failed || strcmp(r.kind, "unreachable") == 0);
     if (p != PROMPT_NONE || busy) {
         ESP_LOGI(TAG, "call result \"%s\": prompt %s%s", r.kind, prompt_name(p), busy ? ", then busy tone" : "");
         feedback(p, busy ? APP_BUSY_TONE_MS : 0);
@@ -286,8 +301,20 @@ typedef struct {
 } press_run_t;
 
 static press_run_t s_run = {.slot = -1};
-/* Slot to call once the emergency tone ends, -1 = none. */
-static int s_em_call = -1;
+/* Slot to call once the emergency tone ends, -1 = none. Atomic: the SIP
+ * task reads it too (app_incoming_check). It stays set after the call is
+ * queued, until the SIP state leaves IDLE (or the start visibly failed), so
+ * an incoming INVITE can never slip in between the request and the call. */
+static _Atomic int s_em_call = -1;
+/* When emergency_poll queued that call (0 = not yet), and the result seq
+ * then: a new result with the phone still idle means the start failed. */
+static int64_t s_em_sent_ms;
+static uint32_t s_em_sent_seq;
+
+/* Contact buttons live now (button task), for "any button answers". */
+static int s_nbtn;
+/* When a press answered an incoming call (APP_ANSWER_GUARD_MS). */
+static int64_t s_answer_press_ms = -1000000;
 
 /* Starts a call for the current run's slot: the run's presses that follow
  * are then ignored while the call lasts (override on only). */
@@ -372,17 +399,101 @@ static bool emergency_fire(int idx)
  * test call from the setup page, got there first). */
 static void emergency_poll(void)
 {
-    if (s_em_call < 0 || now_ms() < atomic_load(&s_em_tone_until_ms)) {
+    if (s_em_call < 0) {
+        return;
+    }
+    const int64_t now = now_ms();
+    if (s_em_sent_ms) {
+        /* Queued: done once the SIP task has taken it (state left IDLE), or
+         * the start failed (a new result, still idle; no WiFi, DNS), or as a
+         * backstop after a few seconds. */
+        if (sip_call_state() != CALL_IDLE || sip_result_seq() != s_em_sent_seq || now - s_em_sent_ms > 5000) {
+            s_em_call = -1;
+            s_em_sent_ms = 0;
+        }
+        return;
+    }
+    if (now < atomic_load(&s_em_tone_until_ms)) {
         return;
     }
     const int idx = s_em_call;
-    s_em_call = -1;
     if (sip_call_state() != CALL_IDLE || secret_active()) {
         ESP_LOGW(TAG, "BUTTON %d: emergency call not placed, the phone is busy", idx);
+        s_em_call = -1;
         return;
     }
-    s_run.call_ms = now_ms();
+    s_run.call_ms = now;
+    s_em_sent_seq = sip_result_seq();
+    s_em_sent_ms = now;
     sip_call_contact(idx);
+}
+
+/* Every refusal is 486 Busy Here: the call program tells the caller "The
+ * kid phone can't take a call right now" for busy, while 480 would read as
+ * no-answer ("Nobody answered"), which is only true of a ring timeout. */
+int app_incoming_check(const char **why)
+{
+    cfg_bedtime_t bed;
+    bedtime_state_t bst;
+    config_get_bedtime(&bed);
+    schedule_bedtime_eval(&bed, &bst);
+    if (bst.active) {
+        *why = "bedtime";
+        return 486;
+    }
+    /* Presses fail open before the clock syncs (a child must be able to
+     * call out); an incoming call fails closed: it might be the middle of
+     * the night, and the caller can try again. */
+    if (bst.scheduled && !schedule_time_synced()) {
+        *why = "bedtime set, clock not synced yet";
+        return 486;
+    }
+    if (!usb_audio_handset_connected()) {
+        *why = "no handset";
+        return 486;
+    }
+    if (atomic_load(&s_test_mode) >= 0) {
+        *why = "test mode";
+        return 486;
+    }
+    if (prompt_active()) {
+        *why = "prompt playing";
+        return 486;
+    }
+    if (secret_active()) {
+        *why = "secret message";
+        return 486;
+    }
+    if (now_ms() < atomic_load(&s_em_tone_until_ms) || atomic_load(&s_em_call) >= 0) {
+        *why = "emergency call starting";
+        return 486;
+    }
+    return 0;
+}
+
+/* A press while an incoming call rings: the caller's own button answers
+ * (any button for an extra number, or a slot with no button now); the
+ * others do nothing. Not part of any run, so the answering press never
+ * counts toward an emergency override, and a long-press button is not
+ * armed by it. */
+static void on_press_incoming(int idx)
+{
+    s_run.slot = -1;
+    int slot = -1;
+    char name[32] = "";
+    if (!sip_incoming_ringing() || !sip_incoming_caller(&slot, name, sizeof(name))) {
+        return; /* already answered (waiting for the ACK): nothing to do */
+    }
+    const bool any = slot < 0 || slot >= s_nbtn;
+    if (!any && idx != slot) {
+        ESP_LOGI(TAG, "BUTTON %d: ignored, %s is calling on button %d", idx, name, slot);
+        return;
+    }
+    ESP_LOGI(TAG, "BUTTON %d: answer %s", idx, name);
+    s_answer_press_ms = now_ms();
+    atomic_store(&s_test_mode, -1);
+    atomic_store(&s_busy_until_ms, 0);
+    sip_call_answer();
 }
 
 /* A refusal: the prompt once per run, then quiet (see press_run_t). */
@@ -588,14 +699,27 @@ static void contact_button_poll(int idx, button_t *b, uint8_t mode, bool *armed)
         return;
     }
     *armed = false;
+    /* One look at the call state for the whole press: read twice, an
+     * INVITE arriving in between could turn "not ringing" into "a call to
+     * hang up" and the press would decline the new call. */
+    const call_state_t st = sip_call_state();
+    if (st == CALL_INCOMING && sip_incoming_ringing()) {
+        on_press_incoming(idx);
+        return;
+    }
+    if (st != CALL_IDLE && now_ms() - s_answer_press_ms < APP_ANSWER_GUARD_MS) {
+        s_run.slot = -1;
+        ESP_LOGI(TAG, "BUTTON %d: ignored, the call was just answered", idx);
+        return;
+    }
     if (secret_active()) {
         s_run.slot = -1;
     } else if (run_press(idx)) {
         return; /* part of a run that started a call, or is spent */
     }
-    if (sip_call_state() != CALL_IDLE) {
-        ESP_LOGI(TAG, "BUTTON %d: hang up (state %s)", idx, sip_call_state_name(sip_call_state()));
-        sip_call_hangup();
+    if (st != CALL_IDLE) {
+        ESP_LOGI(TAG, "BUTTON %d: hang up (state %s)", idx, sip_call_state_name(st));
+        sip_call_hangup_press(); /* never declines a call that started ringing since */
     } else if (secret_active()) {
         secret_press(idx);
     } else if (mode == CFG_SECRET_DEDICATED) {
@@ -673,6 +797,7 @@ static void button_task(void *arg)
     static bool armed[CFG_MAX_CONTACTS];
     int nbtn = 0;
     load_buttons(btn, &nbtn, UINT32_MAX, false);
+    s_nbtn = nbtn;
     for (int i = 0; i < CFG_MAX_CONTACTS; i++) {
         sec_mode[i] = config_slot_secret(i, NULL, 0);
     }
@@ -705,6 +830,7 @@ static void button_task(void *arg)
                     ESP_LOGI(TAG, "pins changed on the setup page: applying");
                     const uint32_t changed = pins_apply(&want);
                     load_buttons(btn, &nbtn, changed, true);
+                    s_nbtn = nbtn;
                     for (int i = 0; i < CFG_MAX_CONTACTS; i++) {
                         if ((changed >> i) & 1) {
                             armed[i] = false; /* that button starts over */
@@ -757,6 +883,8 @@ void app_main(void)
     schedule_start();
     contact_leds_start();
     sip_start();
+    /* After sip_start: it follows sip_incoming_ringing(). */
+    ringer_start();
     usb_audio_start();
     audio_engine_start();
     /* 4 KB: the secret steps (secret_begin, the queueing) run on it too. */

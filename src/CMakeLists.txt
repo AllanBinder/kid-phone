@@ -46,4 +46,4 @@ idf_component_register(SRCS ${app_sources}
                                    "${CMAKE_SOURCE_DIR}/twilio/no_answer_pt_br.wav"
                        REQUIRES usb esp_timer driver g711 resampler
                                 esp_wifi esp_netif esp_event nvs_flash lwip mbedtls
-                                esp_http_client esp_http_server json esp_driver_uart esp_app_format esp-tls)
+                                esp_http_client esp_http_server json esp_driver_uart esp_driver_ledc esp_app_format esp-tls)

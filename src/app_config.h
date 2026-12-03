@@ -64,7 +64,8 @@
 /* After the BOOT reset has erased the config, reboot anyway if the button is
  * still held this long (stuck switch). */
 #define APP_BOOT_RELEASE_WAIT_MS 30000
-/* Contact LED blink half-period while that contact is being called. */
+/* Contact LED blink half-period while that contact is being called (or
+ * talking on a call they made to the phone). */
 #define APP_CONTACT_LED_BLINK_MS 300
 /* Busy tone length when a button has no contact or the contact is outside
  * their available hours (no call is placed). */
@@ -230,6 +231,49 @@
  * home NAT keeps the SIP mapping open for the remote BYE. */
 #define APP_SIP_KEEPALIVE_MS    20000
 
+/* Incoming calls. With at least one number allowed to call the phone
+ * (config_incoming_enabled) the phone registers sip:<user>@<SIP domain>
+ * with the Twilio SIP Domain from the SIP socket, so Twilio's
+ * <Dial><Sip> reaches it through the NAT mapping the REGISTER opened.
+ * Twilio (docs, 2026-11): Expires below 600 s is refused with 423 Interval
+ * Too Brief, above 3600 s is cut to 3600; the domain needs "SIP
+ * Registration" turned on, checked against its credential lists. The
+ * phone asks for APP_SIP_REG_EXPIRES_S and refreshes at half of what Twilio
+ * grants. Failures retry after RETRY_MIN, doubling up to RETRY_MAX. */
+#define APP_SIP_REG_EXPIRES_S   600
+#define APP_SIP_REG_RETRY_MIN_MS 30000
+#define APP_SIP_REG_RETRY_MAX_MS (10 * 60 * 1000)
+/* While registered and idle, a CRLF to the registrar this often keeps the
+ * home NAT's mapping open (most consumer routers drop idle UDP mappings
+ * after 30 to 120 s), so Twilio's INVITE still gets in. */
+#define APP_SIP_REG_KEEPALIVE_MS 20000
+/* Twilio's <Dial timeout> normally CANCELs an unanswered incoming call
+ * first; this local limit is the backstop (480, then idle). */
+#define APP_SIP_INCOMING_RING_MS 75000
+/* Presses this soon after the press that answered are ignored, so a child's
+ * double press does not hang up the call it just picked up. */
+#define APP_ANSWER_GUARD_MS     1500
+/* Contact light blink half-period while that contact calls the phone
+ * (faster than APP_CONTACT_LED_BLINK_MS, so ringing looks different from a
+ * call in progress). */
+#define APP_CONTACT_LED_RING_BLINK_MS 100
+
+/* Ringer: a bare speaker switched by an NPN transistor from one GPIO
+ * (config_ringer_gpio, -1 = none), square wave from LEDC. A classic
+ * electronic warble: the tone flips between F1 and F2 every WARBLE_MS while
+ * a burst sounds, bursts of ON_MS every ON_MS + OFF_MS (the US ring
+ * cadence). Loudness (config_ring_volume, 0..100) sets the duty cycle, at
+ * most 50% (the loudest a square wave gets). The pin is held LOW whenever
+ * the ringer is silent: a pin left high puts DC through the speaker. */
+#define APP_RING_F1_HZ          1000
+#define APP_RING_F2_HZ          1250
+#define APP_RING_WARBLE_MS      40
+#define APP_RING_ON_MS          2000
+#define APP_RING_OFF_MS         4000
+/* The same ring, softly, in the handset earpiece (audio mode MODE_RING), so
+ * a phone with no speaker still rings and it can be tried on the bench. */
+#define APP_RING_EARPIECE_AMPL  0.06f
+
 /* 1: print every full SIP message at INFO (bring-up). 0 (default): full messages at
  * DEBUG only, first lines still at INFO. Authorization header values are
  * always redacted and the destination number is masked to its last 4 digits. */
@@ -315,6 +359,17 @@
 /* SIP header with the ring time in seconds (APP_RING_S_LO..HI) on every
  * INVITE; must match RING_HEADER in twilio/voice.js. */
 #define APP_SIP_RING_HEADER     "X-Kidphone-Ring"
+/* On an incoming call's INVITE (Twilio Function <Dial><Sip>): the caller's
+ * E.164 number. The phone checks it against its own incoming list, and
+ * falls back to the user part of the From URI when it is missing; must
+ * match twilio/voice.js. */
+#define APP_SIP_FROM_HEADER     "X-Kidphone-From"
+/* On an incoming call's INVITE, beside X-Kidphone-From: the per-phone key
+ * (NVS phone_key, Function variable PHONE_KEY). Only the call program knows
+ * it, so an INVITE without it did not come through the Function's caller
+ * check: anyone who can reach the phone's UDP port could otherwise ring it
+ * as a listed caller. Redacted in the SIP log; must match twilio/voice.js. */
+#define APP_SIP_KEY_HEADER      "X-Kidphone-Key"
 /* What a full setup installs in Twilio (voice.js and its assets). Bump it
  * whenever twilio/voice.js or an asset changes: a phone whose stored value
  * (NVS tw_prog, 0 = set up before this marker existed) is lower shows "Run
@@ -328,7 +383,7 @@
  *      lines in those languages)
  *   5  (2026-11-09, 0.8.2): ring time from the X-Kidphone-Ring header
  *      instead of a fixed 30 s <Dial timeout> */
-#define APP_TW_PROGRAM_VERSION  5
+#define APP_TW_PROGRAM_VERSION  6
 
 /* ---------------------------------------------------------------------------
  * Secret messages: a recording from the handset mic, emailed by the phone

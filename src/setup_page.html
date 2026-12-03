@@ -113,6 +113,11 @@ a.jump { color: var(--accent); font-size: 14px; font-weight: 600; white-space: n
 .pinrow select { width: auto; min-width: 110px; padding: 6px 8px; }
 .pinrow button.mini { margin: 0 0 0 auto; }
 .secret-box { margin: 10px 0 0; }
+.xrow { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; padding: 6px 0; }
+.xrow > div { flex: 1 1 160px; }
+.xrow label { margin-top: 4px; }
+.xrow button.mini { margin: 0 0 6px; }
+#incoming-box { border-top: 1px solid var(--line); margin: 16px 0 0; padding: 14px 0 0; }
 .secret-box select { max-width: 320px; }
 #c-secret details { margin: 12px 0 0; }
 #c-secret details > summary { font-size: 15px; }
@@ -132,15 +137,28 @@ footer { color: var(--muted); font-size: 14px; text-align: center; margin-top: 2
     <div class="row"><span>Clock</span><span id="s-clock">...</span></div>
     <div class="row"><span>Calls come from</span><span id="s-from">...</span></div>
     <div class="row hidden" id="r-key"><span>Changing numbers</span><span id="s-key">...</span></div>
+    <div class="row hidden" id="r-in"><span>Incoming calls</span><span id="s-in">...</span></div>
     <div class="row hidden" id="r-secret"><span>Secret messages</span><span><span id="s-secret">...</span><a class="jump" href="#c-secret" id="l-secret">Settings</a></span></div>
     <div class="note hidden" id="old-login">This phone still uses the shared login from older software. Press <b>Run setup again</b> below to give it its own.</div>
-    <div class="note hidden" id="old-program">Your Twilio account still has the call program from older phone software. Press <b>Run setup again</b> below to update it (the phone then tells your child when nobody answers, in the phone's language, and uses your ring time).</div>
+    <div class="note hidden" id="old-program">Your Twilio account still has the call program from older phone software. Press <b>Run setup again</b> below to update it (the phone then tells your child when nobody answers, in the phone's language, uses your ring time, and can take incoming calls).</div>
   </section>
 
   <section class="card">
     <h2>Who the phone calls</h2>
     <p>Each button on the phone calls one person, and the light next to it is on when they can be called. <span id="family-n">You can fill in one to four.</span></p>
     <form id="family" autocomplete="off"></form>
+    <div id="incoming-box">
+      <h3>Incoming calls</h3>
+      <p class="hint">Off unless you turn it on. Tick <b>Allow incoming calls from this number</b> for anyone above who may call the phone, or add other people below. When one of them calls your Twilio number, the phone rings and that person's light blinks; your child presses their button to answer. Calls from anyone else are turned away by Twilio and never ring, and the phone does not ring during bedtime.</p>
+      <label>Other people who may call (no button)</label>
+      <p class="hint">Up to <span id="x-max">8</span>. They can call the phone but have no button of their own: when one of them calls, all the lights blink and any button answers. They can't be called from the phone.</p>
+      <div id="x-rows"></div>
+      <button type="button" class="secondary mini" id="b-x-add">+ Add someone</button>
+      <label for="in-code">Code callers must type (optional)</label>
+      <input id="in-code" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off" placeholder="4 to 8 digits" style="max-width: 160px">
+      <p class="hint">4 to 8 digits. With a code, the person calling hears a request to type it on their keypad before the phone rings, which protects against someone faking a family member's number. Give the code to the people who may call; leave it empty for no code.</p>
+      <p class="hint" id="code-state"></p>
+    </div>
     <button type="button" id="b-save" class="hidden">Save</button>
     <p class="hint" id="save-msg"></p>
     <div class="alert hidden" id="save-err">
@@ -274,8 +292,20 @@ footer { color: var(--muted); font-size: 14px; text-align: center; margin-top: 2
     <p class="hint hidden" id="pin-full">Every pin is in use. To add another button, set one of the lights to No light to free its pin.</p>
     <div class="alert hidden" id="pin-warn"></div>
     <p class="hint">A light is optional. A button with no light still calls, it just can't show when the person is available or that it's bedtime. Changes work as soon as you press Save, no restart needed.</p>
+    <div class="pinrow"><b>Ringer</b>Speaker <span id="ringer-sel"></span></div>
+    <p class="hint">Optional: a small speaker that rings out loud for incoming calls. It needs a small transistor between the pin and the speaker (see the README), never the speaker straight on the pin, and a 10k resistor from the transistor's base to ground so the speaker stays silent while the phone starts up or is being updated. Without one, the phone rings only in the handset. Set how loud it rings under Ringer below.</p>
     <button type="button" id="b-pins">Save</button>
     <p class="hint" id="pins-msg"></p>
+  </section>
+
+  <section class="card" id="c-ringer">
+    <h2>Ringer</h2>
+    <label for="ringvol">Ring volume</label>
+    <input id="ringvol" type="range" min="0" max="100" step="5" value="60" style="max-width: 320px">
+    <p class="hint"><b id="ringvol-val">60</b> out of 100. How loud the ringer speaker rings when someone calls the phone (see Incoming calls above). 0 keeps the speaker quiet; the handset still rings. Needs a ringer pin under Buttons and lights.</p>
+    <button type="button" id="b-ringvol">Save</button>
+    <button type="button" class="secondary" id="b-ringtest">Test ring</button>
+    <p class="hint" id="ringvol-msg"></p>
   </section>
 
   <section class="card hidden" id="c-tw">
@@ -486,8 +516,12 @@ const el = (tag, props, ...kids) => {
   return e;
 };
 let st = null, formSig = null, dirty = false, watchSeq = null, pollTimer = null;
+let lastShown = false; /* the last call line was filled once (a missed call from before the page opened) */
+let declined = false;  /* Decline was pressed for the call ringing now */
 let twMode = null; /* null | "setup" | "numbers" | "full" */
 let pendingContacts = null; /* contacts waiting for the Auth Token ("numbers" mode) */
+let pendingExtra = null; /* the other incoming callers sent with pendingContacts */
+let pendingCode = null; /* the callers' code sent with pendingContacts */
 /* A setup run started by Save or Connect: {run, contacts, before, via}.
  * run = setup run id, contacts = what was sent, before = the phone's saved
  * contacts at that moment, via = "key" (phone's own limited key), "token"
@@ -501,6 +535,8 @@ let emDirty = false; /* emergency presses edited, not saved yet */
 let bedDirty = false, bedSig = null; /* bedtime edited, not saved yet / what the form was loaded from */
 let resetting = false; /* factory reset sent: stop polling, the phone is going away */
 let pinRows = null; /* [{button, lamp}] being edited, lamp -1 = no light */
+let pinRinger = -1; /* ringer speaker pin being edited, -1 = none */
+let ringVolDirty = false; /* ring volume moved, not saved yet */
 let pinDirty = false, pinSig = null; /* pins edited, not saved yet / what the rows were loaded from */
 let secDirty = false, secSig = null; /* secret message settings edited / what the form was loaded from */
 let secTestSeq = null; /* test email sent: the test status seq before it, until it has an outcome */
@@ -606,6 +642,12 @@ function contactBlock(i, c) {
   const numCol = el("div", {}, el("label", {textContent: "Phone number"}), num);
   box.append(el("div", {className: "two"}, el("div", {}, nameLabel, name), numCol));
 
+  /* Incoming calls: this number may call the phone (off by default). */
+  const inc = el("input", {type: "checkbox", checked: !!c.incoming});
+  inc.className = "f-in";
+  const incLabel = el("label", {className: "toggle"}, inc, "Allow incoming calls from this number");
+  box.append(incLabel);
+
   const tog = el("input", {type: "checkbox", checked: !!sched.enabled});
   tog.className = "f-sched";
   const togLabel = el("label", {className: "toggle"}, tog, "Only when they're available");
@@ -647,6 +689,7 @@ function contactBlock(i, c) {
   const sync = () => {
     const ded = sec.value === "dedicated";
     numCol.classList.toggle("hidden", ded);
+    incLabel.classList.toggle("hidden", ded);
     togLabel.classList.toggle("hidden", ded);
     panel.classList.toggle("hidden", ded || !tog.checked);
     mailBox.classList.toggle("hidden", sec.value === "off");
@@ -667,15 +710,83 @@ function refreshAddButtons() {
   });
 }
 
+/* ---------- other people who may call (incoming, no button) ---------- */
+
+const xMax = () => (st.incoming && st.incoming.max_extra) || 8;
+const savedExtra = () => ((st.incoming && st.incoming.extra) || []).map((x) => ({name: x.name || "", number: x.number || ""}));
+const savedCode = () => (st.incoming && st.incoming.code) || "";
+
+/* The saved code, so the parent can read it back, or why one helps. */
+function renderCode() {
+  const code = savedCode();
+  $("code-state").replaceChildren(...(code ? ["Saved code: ", el("b", {textContent: code}), "."]
+    : ["Caller ID can be faked, so without a code someone could pose as a person on this list and make the phone ring; a code prevents that."]));
+}
+
+/* Read the code field: {code} ("" = no code) or {error}. Spaces are dropped. */
+function readCode() {
+  const code = $("in-code").value.replace(/\s+/g, "");
+  if (code && !/^[0-9]{4,8}$/.test(code)) return {error: "The code callers must type: use 4 to 8 digits, or leave it empty for no code."};
+  return {code};
+}
+
+function extraRow(x) {
+  const name = el("input", {maxLength: 31, placeholder: "Name", value: x.name || ""});
+  const num = el("input", {type: "tel", placeholder: "+1 555 123 4567", value: x.number || ""});
+  name.className = "x-name";
+  num.className = "x-num";
+  const row = el("div", {className: "xrow"},
+    el("div", {}, el("label", {textContent: "Name"}), name),
+    el("div", {}, el("label", {textContent: "Phone number"}), num));
+  const rm = el("button", {type: "button", className: "secondary mini", textContent: "Remove"});
+  rm.addEventListener("click", () => { row.remove(); dirty = true; refreshExtraAdd(); if (!pendingRun) saveNote(""); updSaveButton(); });
+  row.append(rm);
+  return row;
+}
+
+function refreshExtraAdd() {
+  $("b-x-add").disabled = $("x-rows").children.length >= xMax();
+  $("x-max").textContent = xMax();
+}
+
+$("b-x-add").addEventListener("click", () => {
+  if ($("x-rows").children.length >= xMax()) return;
+  $("x-rows").append(extraRow({}));
+  dirty = true;
+  refreshExtraAdd();
+  $("x-rows").lastChild.querySelector(".x-name").focus();
+});
+$("incoming-box").addEventListener("input", () => { dirty = true; if (!pendingRun) saveNote(""); updSaveButton(); });
+
+/* Read the extra rows: [{name, number}] (rows with no number left out), or {error}. */
+function readExtra() {
+  const out = [];
+  for (const row of $("x-rows").children) {
+    const name = row.querySelector(".x-name").value.trim();
+    const number = row.querySelector(".x-num").value.trim();
+    if (!number) {
+      if (name) return {error: name + ": add their phone number, or remove the row."};
+      continue;
+    }
+    out.push({name, number});
+  }
+  return {extra: out};
+}
+
 /* What the phone has saved (not the live availability), to notice changes. */
 function savedSig() {
-  return JSON.stringify([nslots(), (st.twilio.contacts || []).map((c) => [c.name, c.number, c.schedule, c.secret, c.email])]);
+  return JSON.stringify([nslots(), (st.twilio.contacts || []).map((c) => [c.name, c.number, c.schedule, c.secret, c.email, !!c.incoming]),
+    savedExtra(), savedCode()]);
 }
 
 function loadForm() {
   const f = $("family");
   const cs = (st.twilio.contacts || []);
   f.replaceChildren(...Array.from({length: nslots()}, (_, i) => contactBlock(i, cs[i] || {})));
+  $("x-rows").replaceChildren(...savedExtra().map(extraRow));
+  refreshExtraAdd();
+  $("in-code").value = savedCode();
+  renderCode();
   formSig = savedSig();
   dirty = false;
 }
@@ -706,10 +817,15 @@ function readForm() {
       windows.push({days, start: mins(from.value || "00:00"), end: mins(to.value || "00:00")});
     }
     if (number && on && !windows.length) return {error: "Button " + (i + 1) + ": add at least one time when they are available."};
-    out.push({name, number, schedule: {enabled: on, tz: opt ? opt.dataset.tz : "", tz_name: opt ? opt.dataset.name : "", windows}, secret, email});
+    const incoming = !!number && box.querySelector(".f-in").checked;
+    out.push({name, number, schedule: {enabled: on, tz: opt ? opt.dataset.tz : "", tz_name: opt ? opt.dataset.name : "", windows}, secret, email, incoming});
   }
   if (!out.some((c) => c.number || c.secret === "dedicated")) return {error: "Add at least one person to call, with their phone number, or a secret button."};
-  return {contacts: out};
+  const x = readExtra();
+  if (x.error) return x;
+  const k = readCode();
+  if (k.error) return k;
+  return {contacts: out, extra: x.extra, code: k.code};
 }
 
 /* Save shows once Twilio is set up, or before that for secret buttons only
@@ -721,6 +837,9 @@ function secretsOnlyForm() {
     if (m === "dedicated") ded = true;
     else if (box.querySelector(".f-num").value.trim()) nums = true;
   });
+  /* Other incoming callers need Twilio too. */
+  for (const row of $("x-rows").children) if (row.querySelector(".x-num").value.trim()) nums = true;
+  if ($("in-code").value.trim()) nums = true;
   return ded && !nums;
 }
 function updSaveButton() {
@@ -751,7 +870,7 @@ function normNum(n) {
   return n.replace(/[ \-.()\/]/g, "");
 }
 const tail = (n) => "..." + n.slice(-4);
-const savedContacts = () => (st.twilio.contacts || []).map((c) => ({name: c.name || "", number: c.number || "", secret: c.secret || "off", email: c.email || ""}));
+const savedContacts = () => (st.twilio.contacts || []).map((c) => ({name: c.name || "", number: c.number || "", secret: c.secret || "off", email: c.email || "", incoming: !!c.incoming}));
 
 /* The run ended "done": check that the phone really stores what was sent,
  * then say per button what it calls now. */
@@ -772,13 +891,27 @@ function saveSucceeded(pr) {
       if (b.secret !== "dedicated" || c.email !== b.email) lines.push("Button " + (i + 1) + " now records secrets for " + (c.name || c.email) + ".");
     } else if (c.number && c.number !== b.number) lines.push("Button " + (i + 1) + " (" + c.name + ") now calls " + tail(c.number) + ".");
     else if (!c.number && (b.number || b.secret === "dedicated")) lines.push("Button " + (i + 1) + " is now unused.");
+    if (c.number && !!c.incoming !== !!b.incoming) lines.push((c.name || "Button " + (i + 1)) + (c.incoming ? " can now call the phone." : " can no longer call the phone."));
   });
+  const xNow = savedExtra().map((x) => x.number).sort().join(), xWas = (pr.beforeExtra || []).map((x) => x.number).sort().join();
+  if (pr.beforeExtra && xNow !== xWas) {
+    const n = savedExtra().length;
+    lines.push(n ? (n === 1 ? "1 other person" : n + " other people") + " can call the phone." : "No other people can call the phone.");
+  }
+  const kNow = savedCode();
+  if (pr.beforeCode !== undefined && kNow !== pr.beforeCode) {
+    lines.push(!kNow ? "Callers no longer type a code." : pr.beforeCode ? "Callers now type the new code " + kNow + "." : "Callers now type the code " + kNow + " before the phone rings.");
+  }
   saveNote(lines.length ? "Saved. " + lines.join(" ") : "Saved.", "good");
   showSaveErr(null);
   pendingContacts = null;
+  pendingExtra = null;
+  pendingCode = null;
   /* Reload the form from the phone unless it was edited again meanwhile. */
   const f = readForm();
-  if (!f.error && JSON.stringify(f.contacts) === JSON.stringify(pr.contacts)) loadForm();
+  if (!f.error && JSON.stringify(f.contacts) === JSON.stringify(pr.contacts) &&
+      (!pr.extra || JSON.stringify(f.extra) === JSON.stringify(pr.extra)) &&
+      (pr.code === undefined || pr.code === null || f.code === pr.code)) loadForm();
 }
 
 /* Any other outcome: keep the edits, say why, offer a retry. */
@@ -795,8 +928,10 @@ function saveFailed(pr, s) {
   $("b-save-token").textContent = pr.via === "token" ? "Enter the Auth Token again" : "Use the Auth Token instead";
 }
 
-function askToken(contacts, why) {
+function askToken(contacts, why, extra, code) {
   pendingContacts = contacts;
+  pendingExtra = extra || null;
+  pendingCode = typeof code === "string" ? code : null;
   saveNote("Not saved yet. Enter your Auth Token in the box below to finish.", "bad");
   openTwilio("numbers", why);
   $("c-tw").scrollIntoView({behavior: "smooth", block: "start"});
@@ -816,7 +951,7 @@ function trackSave(s, running) {
     /* Twilio no longer accepts the key: send the same contacts with the token. */
     showSaveErr(null);
     dirty = true;
-    askToken(pr.contacts, s.error + " " + (s.hint || ""));
+    askToken(pr.contacts, s.error + " " + (s.hint || ""), pr.extra, pr.code);
   } else {
     saveFailed(pr, s);
   }
@@ -841,6 +976,22 @@ function availText(c) {
   return ["Not available", false];
 }
 
+/* Incoming calls line from the phone's registration with Twilio, which the
+ * calls come through: [text, ok]. */
+function regText(inc, w) {
+  switch (inc.reg_state) {
+    case undefined: return ["On", true];
+    case "REGISTERED": return ["Ready to receive calls", true];
+    case "REGISTERING": return ["Connecting to Twilio...", true];
+    case "OFF": return w.connected ? ["Connecting to Twilio...", true] : ["Off while the phone is not on WiFi", false];
+  }
+  const code = inc.reg_code || 0;
+  if ([401, 403, 404].includes(code))
+    return ["Twilio is not letting the phone take calls yet. Press Run setup again once to fix it (phones set up with older software need this).", false];
+  if (!code) return ["Can't reach Twilio to take calls. The phone keeps trying; check the WiFi and the internet connection.", false];
+  return ["Twilio turned the phone away (SIP status " + code + "). The phone keeps trying; if this stays, press Run setup again.", false];
+}
+
 function render() {
   const w = st.wifi, t = st.twilio, cs = t.contacts || [];
   setText("s-wifi", w.connected ? "Connected to " + w.ssid + (w.ip ? " (" + w.ip + ")" : "") : "Not connected", w.connected ? "good" : "bad");
@@ -852,6 +1003,21 @@ function render() {
   show("r-key", t.provisioned);
   setText("s-key", t.numbers_key ? "Just press Save (no Auth Token needed)" :
     "Needs your Auth Token each time (press Run setup again once to fix)", t.numbers_key ? "good" : "bad");
+  const inc = st.incoming;
+  show("r-in", t.provisioned && !!inc);
+  renderCode();
+  if (inc) {
+    let txt = "Off", ok = true;
+    if (inc.enabled) {
+      if (!inc.program_ready) { txt = "Press Run setup again once to turn them on"; ok = false; }
+      else if (inc.key_ready === false) { txt = "Press Run setup again once to finish turning them on"; ok = false; }
+      else if (!inc.number_routed) { txt = "Not set up: your Twilio number answers calls for something else (see the setup log after Run setup again)"; ok = false; }
+      else [txt, ok] = regText(inc, w);
+      if (ok && inc.code) txt += " (callers type a code first)";
+    }
+    setText("s-in", txt, inc.enabled ? (ok ? "good" : "bad") : "");
+    $("s-in").title = inc.reg_error ? inc.reg_error + (inc.reg_code ? " (SIP status " + inc.reg_code + ")" : "") : "";
+  }
   show("old-login", t.provisioned && !t.login_current);
   show("old-program", t.provisioned && t.login_current && t.program_current === false);
   $("fw").textContent = "Firmware " + st.firmware;
@@ -863,6 +1029,9 @@ function render() {
   const rg = $("ring");
   if (set.ring_seconds_lo) { rg.min = set.ring_seconds_lo; rg.max = set.ring_seconds_hi; }
   if (set.ring_seconds && document.activeElement !== rg && !ringDirty) { rg.value = set.ring_seconds; $("ring-val").textContent = set.ring_seconds; }
+  const rvol = $("ringvol");
+  if (set.ring_volume_hi) rvol.max = set.ring_volume_hi;
+  if (set.ring_volume !== undefined && document.activeElement !== rvol && !ringVolDirty) { rvol.value = set.ring_volume; $("ringvol-val").textContent = set.ring_volume; }
   if (set.lang && !langDirty) $("lang").value = set.lang;
   const em = $("emtaps");
   if (set.emergency_taps !== undefined && document.activeElement !== em && !emDirty) em.value = set.emergency_taps ? set.emergency_taps : "";
@@ -921,10 +1090,21 @@ function render() {
     b.addEventListener("click", () => testCall(i));
     return b;
   }));
+  /* Someone calling the phone: watch it like a test call so the page says
+   * how it ended (a missed call, or the call ended). */
+  const ci = st.call.incoming, ringing = cs2 === "INCOMING" && !!ci && ci.ringing;
+  if (cs2 === "INCOMING" && watchSeq === null) watchSeq = st.call.last.seq;
   $("b-hang").disabled = idle;
+  $("b-hang").textContent = ringing ? "Decline" : "Hang up";
   const who = st.call.contact >= 0 && cs[st.call.contact] ? cs[st.call.contact].name : "";
-  const words = {IDLE: "", CALLING: "Calling " + who + "...", RINGING: "Ringing...", IN_CALL: "Connected. Talk on the handset.", ENDING: "Hanging up..."};
+  const caller = (ci && ci.name) || "Someone";
+  const words = {IDLE: "", CALLING: "Calling " + who + "...", RINGING: "Ringing...", IN_CALL: "Connected. Talk on the handset.", ENDING: "Hanging up...",
+    INCOMING: ringing ? caller + " is calling. The phone is ringing: " + (ci.slot >= 0 && cs[ci.slot] ? "press " + (cs[ci.slot].name || "button " + (ci.slot + 1)) + "'s button" : "press any button") +
+      " to answer, or Decline here." : "Answering " + caller + "..."};
+  if (cs2 === "IN_CALL" && ci) words.IN_CALL = "Talking with " + caller + ". Talk on the handset.";
   if (!idle || watchSeq !== null) $("call-state").textContent = words[cs2] || cs2;
+  else if (!lastShown && st.call.last.incoming && st.call.last.kind === "missed") $("call-state").textContent = st.call.last.message;
+  lastShown = true;
   checkCallResult();
 }
 
@@ -933,6 +1113,16 @@ function checkCallResult() {
   const r = st.call.last;
   if (r.seq === watchSeq || st.call.state !== "IDLE") return;
   watchSeq = null;
+  const wasDeclined = declined;
+  declined = false;
+  if (r.incoming && r.kind !== "timeup") {
+    /* Someone called the phone: never a failure, just how it ended. */
+    show("call-err", false);
+    const from = r.caller || "an allowed number";
+    $("call-state").textContent = r.answered ? "Call with " + from + " ended." :
+      wasDeclined ? "You declined the call from " + from + "." : r.message || "Missed call from " + from + ".";
+    return;
+  }
   if (r.kind === "timeup") {
     /* Not a problem: the phone hung up at the call length limit. */
     show("call-err", false);
@@ -1177,14 +1367,14 @@ $("b-save").addEventListener("click", async () => {
   if (f.error) { saveNote(f.error, "bad"); return; }
   showSaveErr(null);
   $("b-save").disabled = true;
-  const before = savedContacts();
+  const before = savedContacts(), beforeExtra = savedExtra(), beforeCode = savedCode();
   let r;
-  try { r = await api("/api/contacts", {contacts: f.contacts}); } catch (e) { r = {ok: false, j: {error: "The phone did not answer. Check that it is on, then press Save again."}}; }
+  try { r = await api("/api/contacts", {contacts: f.contacts, incoming_extra: f.extra, incoming_code: f.code}); } catch (e) { r = {ok: false, j: {error: "The phone did not answer. Check that it is on, then press Save again."}}; }
   $("b-save").disabled = false;
   if (r.ok && r.j.updating) {
-    /* Numbers changed: the phone updates Twilio with its own limited key.
-     * The edits stay dirty until the run is confirmed. */
-    pendingRun = {run: r.j.run, contacts: f.contacts, before, via: "key"};
+    /* Numbers (or who may call in) changed: the phone updates Twilio with
+     * its own limited key. The edits stay dirty until the run is confirmed. */
+    pendingRun = {run: r.j.run, contacts: f.contacts, extra: f.extra, code: f.code, before, beforeExtra, beforeCode, via: "key"};
     saveNote((r.j.message || "Telling Twilio about the new numbers...") + " Wait for \"Saved\" here before you try the buttons.");
     kick();
   } else if (r.ok) {
@@ -1194,14 +1384,14 @@ $("b-save").addEventListener("click", async () => {
     try { s2 = await api("/api/status"); } catch (e) {}
     if (s2 && s2.ok) {
       st = s2.j;
-      saveSucceeded({run: null, contacts: f.contacts, before, via: "direct"});
+      saveSucceeded({run: null, contacts: f.contacts, extra: f.extra, code: f.code, before, beforeExtra, beforeCode, via: "direct"});
     } else {
       saveNote("Saved.", "good");
       dirty = false;
     }
     kick();
   } else if (r.j.needs_token) {
-    askToken(f.contacts, r.j.error);
+    askToken(f.contacts, r.j.error, f.extra, f.code);
   } else {
     saveNote("Not saved: " + (r.j.error || "Try again."), "bad");
   }
@@ -1212,26 +1402,30 @@ $("b-save-retry").addEventListener("click", () => {
   const f = readForm();
   if (f.error) { saveNote(f.error, "bad"); return; }
   showSaveErr(null);
-  askToken(f.contacts, "Try again with your Auth Token.");
+  askToken(f.contacts, "Try again with your Auth Token.", f.extra, f.code);
 });
 $("b-save-token").addEventListener("click", () => {
   const f = readForm();
   if (f.error) { saveNote(f.error, "bad"); return; }
   showSaveErr(null);
-  askToken(f.contacts, "Enter your Auth Token to tell Twilio about the numbers above.");
+  askToken(f.contacts, "Enter your Auth Token to tell Twilio about the numbers above.", f.extra, f.code);
 });
 
 $("b-connect").addEventListener("click", async () => {
   const mode = !st.twilio.provisioned ? "setup" : twMode;
-  let contacts = pendingContacts;
+  let contacts = pendingContacts, extra = pendingExtra, code = pendingCode;
   if (mode !== "numbers" || !contacts) {
     const f = readForm();
     if (f.error) { alert(f.error); return; }
     contacts = f.contacts;
+    extra = f.extra;
+    code = f.code;
   }
   const body = {account_sid: $("sid").value.trim(), auth_token: $("token").value.trim(), contacts, full: mode !== "numbers"};
+  if (extra) body.incoming_extra = extra;
+  if (typeof code === "string") body.incoming_code = code;
   $("b-connect").disabled = true;
-  const before = savedContacts();
+  const before = savedContacts(), beforeExtra = savedExtra(), beforeCode = savedCode();
   let r;
   try { r = await api("/api/provision", body); } catch (e) { r = {ok: false, j: {}}; }
   $("token").value = "";
@@ -1241,11 +1435,13 @@ $("b-connect").addEventListener("click", async () => {
     return;
   }
   /* Older firmware answers without a run id: then only the progress card reports. */
-  pendingRun = typeof r.j.run === "number" ? {run: r.j.run, contacts, before, via: mode === "numbers" ? "token" : "setup"} : null;
+  pendingRun = typeof r.j.run === "number" ? {run: r.j.run, contacts, extra, code, before, beforeExtra, beforeCode, via: mode === "numbers" ? "token" : "setup"} : null;
   if (mode === "numbers") saveNote("Telling Twilio about the new numbers... Wait for \"Saved\" here before you try the buttons.");
   showSaveErr(null);
   twMode = null;
   pendingContacts = null;
+  pendingExtra = null;
+  pendingCode = null;
   kick();
 });
 
@@ -1271,6 +1467,25 @@ $("b-ring").addEventListener("click", async () => {
   $("b-ring").disabled = false;
   $("ring-msg").textContent = r.ok ? "Saved." : (r.j.error || "Could not save. Try again.");
   if (r.ok) { ringDirty = false; kick(); }
+});
+
+$("ringvol").addEventListener("input", () => { ringVolDirty = true; $("ringvol-val").textContent = $("ringvol").value; $("ringvol-msg").textContent = ""; });
+$("b-ringvol").addEventListener("click", async () => {
+  $("b-ringvol").disabled = true;
+  let r;
+  try { r = await api("/api/settings", {ring_volume: Number($("ringvol").value)}); } catch (e) { r = {ok: false, j: {}}; }
+  $("b-ringvol").disabled = false;
+  $("ringvol-msg").textContent = r.ok ? "Saved." : (r.j.error || "Could not save. Try again.");
+  if (r.ok) { ringVolDirty = false; kick(); }
+});
+
+$("b-ringtest").addEventListener("click", async () => {
+  $("b-ringtest").disabled = true;
+  let r;
+  try { r = await api("/api/ringer/test", {}); } catch (e) { r = {ok: false, j: {}}; }
+  $("ringvol-msg").textContent = r.ok ? (r.j.message || "Ringing the speaker for 3 seconds.") +
+    (ringVolDirty ? " It rings at the saved volume; press Save to try the new one." : "") : (r.j.error || "Could not ring. Try again.");
+  setTimeout(() => { $("b-ringtest").disabled = false; }, 3000);
 });
 
 /* ---------- emergency calls ---------- */
@@ -1378,9 +1593,10 @@ const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
 function renderPins() {
   const p = st.pins;
   if (!p) return;
-  const sig = JSON.stringify(p.buttons);
+  const sig = JSON.stringify([p.buttons, p.ringer]);
   if (sig !== pinSig && !pinDirty) {
     pinRows = p.buttons.map((b) => ({button: b.button, lamp: b.lamp}));
+    pinRinger = typeof p.ringer === "number" ? p.ringer : -1;
     pinSig = sig;
     drawPins();
   }
@@ -1396,6 +1612,8 @@ function pinChanged() {
 function freePins(rows) {
   const used = new Set();
   rows.forEach((r) => { used.add(r.button); if (r.lamp >= 0) used.add(r.lamp); });
+  /* The ringer comes from the same pins and never shares one. */
+  if (pinRinger >= 0) used.add(pinRinger);
   return st.pins.assignable.filter((g) => !used.has(g));
 }
 
@@ -1412,6 +1630,9 @@ function pinSelect(cur, free, noneLabel) {
 
 function drawPins() {
   const all = st.pins.assignable, free = freePins(pinRows);
+  const rsel = pinSelect(pinRinger, free, "No ringer");
+  rsel.addEventListener("change", () => { pinRinger = Number(rsel.value); pinChanged(); });
+  $("ringer-sel").replaceChildren(rsel);
   $("pin-rows").replaceChildren(...pinRows.map((r, i) => {
     const bs = pinSelect(r.button, free, null);
     bs.addEventListener("change", () => { r.button = Number(bs.value); pinChanged(); });
@@ -1464,7 +1685,7 @@ $("b-pins").addEventListener("click", async () => {
   if (!pinRows || !pinRows.length) return;
   $("b-pins").disabled = true;
   let r;
-  try { r = await api("/api/pins", {buttons: pinRows}); } catch (e) { r = {ok: false, j: {}}; }
+  try { r = await api("/api/pins", {buttons: pinRows, ringer: pinRinger}); } catch (e) { r = {ok: false, j: {}}; }
   $("b-pins").disabled = false;
   $("pins-msg").textContent = r.ok ? (r.j.message || "Saved.") : (r.j.error || "Could not save. Try again.");
   if (r.ok) { pinDirty = false; pinSig = null; kick(); }
@@ -1607,7 +1828,7 @@ $("l-secret").addEventListener("click", (ev) => {
 $("b-tw-cancel").addEventListener("click", () => {
   /* The edits stay in the form, unsaved. */
   if (pendingContacts) saveNote("Not saved. Press Save when you are ready.", "bad");
-  twMode = null; pendingContacts = null; render();
+  twMode = null; pendingContacts = null; pendingExtra = null; pendingCode = null; render();
 });
 $("b-rerun").addEventListener("click", () => openTwilio("full",
   "Setup runs again with the people above. It gives the phone a fresh login, which fixes most call problems."));
@@ -1676,7 +1897,11 @@ async function testCall(i) {
   if (!r.ok) { watchSeq = null; alert(r.j.error || "Could not start the call."); }
   kick();
 }
-$("b-hang").addEventListener("click", async () => { await api("/api/hangup", {}); kick(); });
+$("b-hang").addEventListener("click", async () => {
+  declined = st.call.state === "INCOMING" && !!st.call.incoming && st.call.incoming.ringing;
+  await api("/api/hangup", {});
+  kick();
+});
 
 poll();
 </script>

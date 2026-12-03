@@ -21,6 +21,7 @@
 #include "modes.h"
 #include "pins.h"
 #include "prompts.h"
+#include "ringer.h"
 #include "schedule.h"
 #include "secret.h"
 #include "sip.h"
@@ -184,6 +185,7 @@ static cJSON *contact_json(const cfg_contact_t *ct)
     static const char *modes[] = {"off", "hold", "dedicated"};
     cJSON_AddStringToObject(ci, "secret", ct->secret <= CFG_SECRET_DEDICATED ? modes[ct->secret] : "off");
     cJSON_AddStringToObject(ci, "email", ct->email);
+    cJSON_AddBoolToObject(ci, "incoming", ct->incoming && ct->number[0]);
     sched_state_t st;
     schedule_eval(sc, &st);
     cJSON_AddBoolToObject(ci, "available", ct->number[0] && st.available);
@@ -265,8 +267,8 @@ static void wifi_json(cJSON *w)
     }
 }
 
-/* Button and light pins: {max, assignable: [gpio...], buttons: [{button,
- * lamp}]}, lamp -1 = no light. */
+/* Button, light and ringer pins: {max, assignable: [gpio...], buttons:
+ * [{button, lamp}], ringer}, lamp / ringer -1 = none. */
 static void pins_json(cJSON *o, const cfg_pins_t *p)
 {
     int all[APP_NUM_ASSIGNABLE];
@@ -279,6 +281,55 @@ static void pins_json(cJSON *o, const cfg_pins_t *p)
         cJSON_AddNumberToObject(e, "button", p->button[i]);
         cJSON_AddNumberToObject(e, "lamp", p->lamp[i]);
         cJSON_AddItemToArray(arr, e);
+    }
+    cJSON_AddNumberToObject(o, "ringer", p->ringer);
+}
+
+/* Incoming calls: who may call the phone besides the ticked contacts, and
+ * whether Twilio is ready to put calls through. */
+static void incoming_json(cJSON *o, const app_cfg_t *c)
+{
+    bool on = c->n_incoming_extra > 0;
+    for (int i = 0; i < CFG_MAX_CONTACTS && !on; i++) {
+        on = c->contacts[i].incoming && c->contacts[i].number[0];
+    }
+    cJSON_AddBoolToObject(o, "enabled", on);
+    cJSON_AddNumberToObject(o, "max_extra", CFG_MAX_INCOMING_EXTRA);
+    /* The code listed callers type before the phone rings ("" = none). Sent
+     * back so the parent can read it again and pass it on. */
+    cJSON_AddStringToObject(o, "code", c->caller_code);
+    cJSON_AddNumberToObject(o, "code_min", CFG_CALLER_CODE_MIN);
+    cJSON_AddNumberToObject(o, "code_max", CFG_CALLER_CODE_MAX);
+    cJSON *arr = cJSON_AddArrayToObject(o, "extra");
+    for (int i = 0; i < c->n_incoming_extra && i < CFG_MAX_INCOMING_EXTRA; i++) {
+        cJSON *e = cJSON_CreateObject();
+        cJSON_AddStringToObject(e, "name", c->incoming_extra[i].name);
+        cJSON_AddStringToObject(e, "number", c->incoming_extra[i].number);
+        cJSON_AddItemToArray(arr, e);
+    }
+    /* The last full setup pointed the Twilio number at the call program; a
+     * number used for something else stays false (the setup log says so). */
+    cJSON_AddBoolToObject(o, "number_routed", c->number_routed);
+    /* Incoming calls need the call program with the incoming path. */
+    cJSON_AddBoolToObject(o, "program_ready", c->call_program >= APP_TW_PROGRAM_VERSION);
+    /* Whether the phone holds the key incoming INVITEs must carry (only
+     * whether, never the key). A phone set up by an earlier build of the
+     * incoming feature has none and refuses every call until setup runs
+     * again. */
+    cJSON_AddBoolToObject(o, "key_ready", c->phone_key[0] != '\0');
+    /* The phone's registration with the Twilio SIP Domain, which the INVITE
+     * comes through. On failure the SIP status of the last REGISTER answer
+     * (0 = no answer) and a short technical reason: 401 / 403 / 404 mostly
+     * mean a phone set up before incoming calls, with no registration set
+     * up at Twilio (Run setup again). */
+    const sip_reg_state_t rs = sip_reg_state();
+    cJSON_AddBoolToObject(o, "registered", rs == SIP_REG_REGISTERED);
+    cJSON_AddStringToObject(o, "reg_state", sip_reg_state_name(rs));
+    if (rs == SIP_REG_FAILED) {
+        char err[80];
+        sip_reg_last_error(err, sizeof(err));
+        cJSON_AddNumberToObject(o, "reg_code", sip_reg_last_code());
+        cJSON_AddStringToObject(o, "reg_error", err);
     }
 }
 
@@ -362,6 +413,8 @@ static esp_err_t h_status(httpd_req_t *req)
     cJSON_AddNumberToObject(set, "ring_seconds", c->ring_s);
     cJSON_AddNumberToObject(set, "ring_seconds_lo", APP_RING_S_LO);
     cJSON_AddNumberToObject(set, "ring_seconds_hi", APP_RING_S_HI);
+    cJSON_AddNumberToObject(set, "ring_volume", c->ring_vol);
+    cJSON_AddNumberToObject(set, "ring_volume_hi", APP_RING_VOLUME_MAX);
     cJSON_AddStringToObject(set, "lang", prompt_lang_code((prompt_lang_t)c->lang));
     cJSON_AddNumberToObject(set, "emergency_taps", c->emerg_taps);
     cJSON_AddNumberToObject(set, "emergency_taps_lo", APP_EMERGENCY_TAPS_LO);
@@ -376,6 +429,7 @@ static esp_err_t h_status(httpd_req_t *req)
     }
     bedtime_json(cJSON_AddObjectToObject(o, "bedtime"), &c->bedtime);
     pins_json(cJSON_AddObjectToObject(o, "pins"), &c->pins);
+    incoming_json(cJSON_AddObjectToObject(o, "incoming"), c);
     secret_json(cJSON_AddObjectToObject(o, "secret"), &c->secret);
     config_wipe(c);
     free(c);
@@ -399,7 +453,19 @@ static esp_err_t h_status(httpd_req_t *req)
     cJSON_AddStringToObject(last, "reason", r.reason);
     cJSON_AddStringToObject(last, "kind", r.kind);
     cJSON_AddStringToObject(last, "message", r.message);
+    cJSON_AddBoolToObject(last, "incoming", r.incoming);
+    cJSON_AddStringToObject(last, "caller", r.caller);
     cJSON_AddNumberToObject(call, "contact", sip_call_contact_index());
+    /* Someone calling the phone (ringing, or talking after the answer):
+     * slot = the button that answers, -1 = any button (no button of their own). */
+    int in_slot;
+    char in_name[32];
+    if (sip_incoming_caller(&in_slot, in_name, sizeof(in_name))) {
+        cJSON *in = cJSON_AddObjectToObject(call, "incoming");
+        cJSON_AddNumberToObject(in, "slot", in_slot);
+        cJSON_AddStringToObject(in, "name", in_name);
+        cJSON_AddBoolToObject(in, "ringing", sip_incoming_ringing());
+    }
 
     cJSON_AddItemToObject(o, "setup", setup);
     return send_json(req, "200 OK", o);
@@ -595,6 +661,8 @@ static const char *parse_contacts(const cJSON *arr, cfg_contact_t *out, char *er
         if (!ct->number[0]) {
             memset(sc, 0, sizeof(*sc)); /* nobody to call: no hours to keep */
         }
+        /* Incoming calls need a number to match the caller against. */
+        ct->incoming = ct->number[0] && cJSON_IsTrue(cJSON_GetObjectItem(it, "incoming"));
         i++;
     }
     if (!config_any_contact(out) && !config_any_dedicated(out)) {
@@ -624,6 +692,144 @@ static bool same_numbers(const cfg_contact_t *a, const cfg_contact_t *b)
     return true;
 }
 
+/*
+ * incoming_extra: [{name, number}, ...], numbers that may call the phone but
+ * have no button. Rows with no number are skipped. Up to
+ * CFG_MAX_INCOMING_EXTRA, each E.164, no number twice, none that is already
+ * a contact's (tick "Allow incoming calls" there instead) or the phone's own
+ * Twilio number (caller_id, may be ""). *n = rows kept. Returns NULL if fine,
+ * else a message for the parent.
+ */
+static const char *parse_extra(const cJSON *arr, const cfg_contact_t *contacts, const char *caller_id,
+                               cfg_incoming_extra_t *out, int *n, char *err, size_t err_len)
+{
+    memset(out, 0, sizeof(cfg_incoming_extra_t) * CFG_MAX_INCOMING_EXTRA);
+    *n = 0;
+    if (!cJSON_IsArray(arr)) {
+        return "Bad list of other people who may call.";
+    }
+    const cJSON *it;
+    cJSON_ArrayForEach(it, arr) {
+        char name[40], trimmed[32], num[20];
+        trim_copy(json_str(it, "name"), name, sizeof(name));
+        trim_copy(json_str(it, "number"), trimmed, sizeof(trimmed));
+        if (!trimmed[0]) {
+            continue;
+        }
+        const char *who = name[0] ? name : "A caller";
+        if (!normalize_number(trimmed, num, sizeof(num))) {
+            snprintf(err, err_len,
+                     "%.31s: write the phone number in international format, starting with + and the country code, "
+                     "like +1 555 123 4567.", who);
+            return err;
+        }
+        if (*n == CFG_MAX_INCOMING_EXTRA) {
+            snprintf(err, err_len, "Up to %d other people can call the phone.", CFG_MAX_INCOMING_EXTRA);
+            return err;
+        }
+        for (int j = 0; j < *n; j++) {
+            if (strcmp(out[j].number, num) == 0) {
+                snprintf(err, err_len, "%.31s: that number is on the list twice.", who);
+                return err;
+            }
+        }
+        for (int j = 0; j < CFG_MAX_CONTACTS; j++) {
+            if (contacts[j].number[0] && strcmp(contacts[j].number, num) == 0) {
+                snprintf(err, err_len,
+                         "%.31s: that number is already on button %d. Tick Allow incoming calls there instead.", who,
+                         j + 1);
+                return err;
+            }
+        }
+        if (caller_id && caller_id[0] && strcmp(caller_id, num) == 0) {
+            snprintf(err, err_len, "%.31s: that is the phone's own Twilio number.", who);
+            return err;
+        }
+        cfg_incoming_extra_t *x = &out[(*n)++];
+        strlcpy(x->name, name[0] ? name : "", sizeof(x->name));
+        if (!x->name[0]) {
+            snprintf(x->name, sizeof(x->name), "Caller %d", *n);
+        }
+        strlcpy(x->number, num, sizeof(x->number));
+    }
+    return NULL;
+}
+
+/*
+ * incoming_code: the digits a listed caller must type before the phone
+ * rings, "" or null for no code. Spaces are dropped; otherwise digits only,
+ * CFG_CALLER_CODE_MIN..CFG_CALLER_CODE_MAX of them. Left out = the saved
+ * code. Returns NULL if fine, else a message for the parent.
+ */
+static const char *parse_code(const cJSON *j, const char *saved, char *out, size_t len)
+{
+    const cJSON *v = cJSON_GetObjectItem(j, "incoming_code");
+    out[0] = '\0';
+    if (!v) {
+        strlcpy(out, saved, len);
+        return NULL;
+    }
+    if (cJSON_IsNull(v)) {
+        return NULL;
+    }
+    if (!cJSON_IsString(v)) {
+        return "Bad code for callers.";
+    }
+    static const char bad[] = "The code callers must type: use 4 to 8 digits, or leave it empty for no code.";
+    size_t n = 0;
+    for (const char *q = v->valuestring; *q; q++) {
+        if (*q == ' ') {
+            continue;
+        }
+        if (*q < '0' || *q > '9' || n >= CFG_CALLER_CODE_MAX || n + 1 >= len) {
+            out[0] = '\0';
+            return bad;
+        }
+        out[n++] = *q;
+    }
+    out[n] = '\0';
+    if (!config_caller_code_valid(out)) {
+        out[0] = '\0';
+        return bad;
+    }
+    return NULL;
+}
+
+/* Same set of numbers that may call in (contacts ticked, plus the extra
+ * list; order, names and duplicates ignored)? A change has to reach
+ * Twilio's INCOMING / INCOMING_EXTRA just like a changed number. */
+static bool same_incoming(const cfg_contact_t *a, const cfg_incoming_extra_t *ax, int an, const cfg_contact_t *b,
+                          const cfg_incoming_extra_t *bx, int bn)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        const cfg_contact_t *x = pass ? b : a, *y = pass ? a : b;
+        for (int i = 0; i < CFG_MAX_CONTACTS; i++) {
+            if (!x[i].incoming || !x[i].number[0]) {
+                continue;
+            }
+            bool found = false;
+            for (int j = 0; j < CFG_MAX_CONTACTS && !found; j++) {
+                found = y[j].incoming && strcmp(x[i].number, y[j].number) == 0;
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        const cfg_incoming_extra_t *xx = pass ? bx : ax, *yx = pass ? ax : bx;
+        const int xn = pass ? bn : an, yn = pass ? an : bn;
+        for (int i = 0; i < xn; i++) {
+            bool found = false;
+            for (int j = 0; j < yn && !found; j++) {
+                found = strcmp(xx[i].number, yx[j].number) == 0;
+            }
+            if (!found) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static cJSON *read_json(httpd_req_t *req)
 {
     char *body = read_body(req);
@@ -638,8 +844,10 @@ static cJSON *read_json(httpd_req_t *req)
 }
 
 /*
- * POST /api/provision {account_sid, auth_token, contacts: [...], full}
- * (older pages send contact_name / contact_number instead of contacts).
+ * POST /api/provision {account_sid, auth_token, contacts: [...],
+ * incoming_extra: [...], incoming_code, full} (older pages send
+ * contact_name / contact_number instead of contacts; incoming_extra or
+ * incoming_code left out keeps the saved list or code).
  * If the phone is already set up with its own login on the same account and
  * full is not true, only the numbers are pushed to Twilio (quick path);
  * otherwise the full setup runs. account_sid may be left out once stored.
@@ -659,14 +867,18 @@ static esp_err_t h_provision(httpd_req_t *req)
     /* Contacts and config are several KB each: heap, not the server stack. */
     cfg_contact_t *ct = calloc(CFG_MAX_CONTACTS, sizeof(cfg_contact_t));
     app_cfg_t *c = malloc(sizeof(app_cfg_t));
-    const bool mem = ct && c;
+    cfg_incoming_extra_t *xt = calloc(CFG_MAX_INCOMING_EXTRA, sizeof(cfg_incoming_extra_t));
+    const bool mem = ct && c && xt;
     cJSON *j = mem ? read_json(req) : NULL;
     if (!j) {
         free(ct);
         free(c);
+        free(xt);
         return mem ? send_msg(req, "400 Bad Request", false, "Missing, too large or bad request.")
                    : send_msg(req, "503 Service Unavailable", false, "The phone is busy. Try again.");
     }
+    config_get(c);
+    int nx = 0;
 
     char sid[40], token[80], errbuf[200];
     trim_copy(json_str(j, "account_sid"), sid, sizeof(sid));
@@ -685,6 +897,18 @@ static esp_err_t h_provision(httpd_req_t *req)
             strlcpy(ct[0].name, "Contact", sizeof(ct[0].name));
         }
     }
+    /* Extra numbers that may call in: the page's list, else the saved one. */
+    const cJSON *xarr = cJSON_GetObjectItem(j, "incoming_extra");
+    if (!err && xarr) {
+        err = parse_extra(xarr, ct, c->caller_id, xt, &nx, errbuf, sizeof(errbuf));
+    } else if (!err) {
+        nx = config_get_incoming_extra(xt, CFG_MAX_INCOMING_EXTRA);
+    }
+    /* The code callers type: the page's, else the saved one. */
+    char code[CFG_CALLER_CODE_MAX + 1] = "";
+    if (!err) {
+        err = parse_code(j, c->caller_code, code, sizeof(code));
+    }
     /* Wipe the token inside the parsed tree before freeing it. */
     cJSON *tok = cJSON_GetObjectItem(j, "auth_token");
     if (cJSON_IsString(tok)) {
@@ -692,7 +916,6 @@ static esp_err_t h_provision(httpd_req_t *req)
     }
     cJSON_Delete(j);
 
-    config_get(c);
     if (!sid[0]) {
         strlcpy(sid, c->account_sid, sizeof(sid));
     }
@@ -718,9 +941,10 @@ static esp_err_t h_provision(httpd_req_t *req)
     config_wipe(c);
     free(c);
 
-    bool started = !err && twilio_provision_start(sid, token, ct, quick);
+    bool started = !err && twilio_provision_start(sid, token, ct, xt, nx, code, quick);
     mbedtls_platform_zeroize(token, sizeof(token));
     free(ct);
+    free(xt);
     if (err) {
         return send_msg(req, "400 Bad Request", false, err);
     }
@@ -737,8 +961,12 @@ static esp_err_t h_provision(httpd_req_t *req)
 }
 
 /*
- * POST /api/contacts {contacts: [...]}: names, schedules and secret message
- * modes, no Twilio token. Numbers may move between buttons freely. A phone
+ * POST /api/contacts {contacts: [...], incoming_extra: [...], incoming_code}:
+ * names, schedules, secret message modes, who may call in and the code they
+ * type, no Twilio token. incoming_extra or incoming_code left out keeps the
+ * saved list or code. A change to who may call in (a ticked contact, the
+ * extra list) or to the code goes to Twilio the same way as a changed
+ * number. Numbers may move between buttons freely. A phone
  * not connected to Twilio can save secret buttons only (no numbers). A changed set of numbers has to
  * reach the Twilio Function's ALLOWED list: with the stored restricted key
  * the update starts right away (202 {updating: true, run}, progress in
@@ -760,34 +988,55 @@ static esp_err_t h_contacts(httpd_req_t *req)
     /* Contacts and config are several KB each: heap, not the server stack. */
     cfg_contact_t *ct = calloc(CFG_MAX_CONTACTS, sizeof(cfg_contact_t));
     app_cfg_t *c = malloc(sizeof(app_cfg_t));
-    if (!ct || !c) {
+    cfg_incoming_extra_t *xt = calloc(CFG_MAX_INCOMING_EXTRA, sizeof(cfg_incoming_extra_t));
+    if (!ct || !c || !xt) {
         free(ct);
         free(c);
+        free(xt);
         cJSON_Delete(j);
         return send_msg(req, "503 Service Unavailable", false, "The phone is busy. Try again.");
     }
+    config_get(c);
     char errbuf[200];
+    int nx = 0;
     const char *err = parse_contacts(cJSON_GetObjectItem(j, "contacts"), ct, errbuf, sizeof(errbuf));
+    const cJSON *xarr = cJSON_GetObjectItem(j, "incoming_extra");
+    if (!err && xarr) {
+        err = parse_extra(xarr, ct, c->caller_id, xt, &nx, errbuf, sizeof(errbuf));
+    } else if (!err) {
+        nx = config_get_incoming_extra(xt, CFG_MAX_INCOMING_EXTRA);
+    }
+    char code[CFG_CALLER_CODE_MAX + 1] = "";
+    if (!err) {
+        err = parse_code(j, c->caller_code, code, sizeof(code));
+    }
     cJSON_Delete(j);
     if (err) {
+        config_wipe(c);
         free(ct);
         free(c);
+        free(xt);
         return send_msg(req, "400 Bad Request", false, err);
     }
-    config_get(c);
     bool provisioned = c->provisioned;
-    bool same = same_numbers(ct, c->contacts);
+    /* Numbers, who may call in and their code: any change has to reach
+     * Twilio. */
+    bool same = same_numbers(ct, c->contacts) &&
+                same_incoming(ct, xt, nx, c->contacts, c->incoming_extra, c->n_incoming_extra) &&
+                strcmp(code, c->caller_code) == 0;
     config_wipe(c);
     free(c);
     /* Once connected, Twilio setup always keeps at least one number. */
     if (provisioned && !config_any_contact(ct)) {
         free(ct);
+        free(xt);
         return send_msg(req, "400 Bad Request", false,
                         "Keep at least one person to call while the phone is connected to Twilio.");
     }
     if (provisioned && !same && config_has_twilio_key()) {
-        bool started = wifi_is_connected() && twilio_provision_start_with_key(ct);
+        bool started = wifi_is_connected() && twilio_provision_start_with_key(ct, xt, nx, code);
         free(ct);
+        free(xt);
         if (!wifi_is_connected()) {
             return send_msg(req, "409 Conflict", false, "The phone is not on WiFi.");
         }
@@ -803,21 +1052,29 @@ static esp_err_t h_contacts(httpd_req_t *req)
         return send_json(req, "202 Accepted", o);
     }
     /* Not connected to Twilio and no numbers at all (secret buttons only):
-     * nothing for Twilio to allow, save right away. */
-    const bool secrets_only = !provisioned && !config_any_contact(ct);
+     * nothing for Twilio to allow, save right away. Extra incoming numbers
+     * and a caller code need Twilio, so they wait for the setup. */
+    const bool secrets_only = !provisioned && !config_any_contact(ct) && nx == 0 && !code[0];
     if (!secrets_only && (!provisioned || !same)) {
         free(ct);
+        free(xt);
         cJSON *o = cJSON_CreateObject();
         cJSON_AddBoolToObject(o, "ok", false);
         cJSON_AddBoolToObject(o, "needs_token", true);
         cJSON_AddStringToObject(o, "error", provisioned
-                                                ? "The phone numbers changed, so Twilio has to be told. Enter your "
-                                                  "Auth Token below."
+                                                ? "The phone numbers or the callers' code changed, so Twilio has "
+                                                  "to be told. Enter your Auth Token below."
                                                 : "Connect to Twilio first.");
         return send_json(req, "409 Conflict", o);
     }
+    /* Same numbers: names (of contacts and extra callers) may still have
+     * changed, so both are saved. */
     esp_err_t saved = config_set_contacts(ct);
+    if (saved == ESP_OK && provisioned) {
+        saved = config_set_incoming_extra(xt, nx);
+    }
     free(ct);
+    free(xt);
     if (saved != ESP_OK) {
         return send_msg(req, "500 Internal Server Error", false, "Could not save. Try again.");
     }
@@ -825,9 +1082,10 @@ static esp_err_t h_contacts(httpd_req_t *req)
     return send_msg(req, "200 OK", true, "Saved.");
 }
 
-/* POST /api/settings {max_call_minutes, lang, emergency_taps, ring_seconds}:
- * phone-only settings, no Twilio (the ring time travels in each INVITE). Any field may be left out; all are checked before any
- * is saved. emergency_taps 0 or null = off. */
+/* POST /api/settings {max_call_minutes, lang, emergency_taps, ring_seconds,
+ * ring_volume}: phone-only settings, no Twilio (the ring time travels in each INVITE). Any field may be left out; all are checked before any
+ * is saved. emergency_taps 0 or null = off. ring_volume: ringer loudness for
+ * incoming calls, a whole number 0..APP_RING_VOLUME_MAX. */
 static esp_err_t h_settings(httpd_req_t *req)
 {
     if (!post_ok(req)) {
@@ -842,14 +1100,21 @@ static esp_err_t h_settings(httpd_req_t *req)
     const cJSON *e = cJSON_GetObjectItem(j, "emergency_taps");
     const cJSON *rg = cJSON_GetObjectItem(j, "ring_seconds");
     const double rs = cJSON_IsNumber(rg) ? rg->valuedouble : 0;
+    const cJSON *rv = cJSON_GetObjectItem(j, "ring_volume");
+    const double vol = cJSON_IsNumber(rv) ? rv->valuedouble : -1;
     bool num = cJSON_IsNumber(v);
     double m = num ? v->valuedouble : 0;
     prompt_lang_t lang = cJSON_IsString(l) ? prompt_lang_from_code(l->valuestring) : PROMPT_LANG_COUNT;
     const bool e_ok = cJSON_IsNull(e) || cJSON_IsNumber(e);
     const double et = cJSON_IsNumber(e) ? e->valuedouble : 0;
     cJSON_Delete(j);
-    if (!v && !l && !e && !rg) {
+    if (!v && !l && !e && !rg && !rv) {
         return send_msg(req, "400 Bad Request", false, "Nothing to save.");
+    }
+    if (rv && (vol != (double)(int)vol || vol < 0 || vol > APP_RING_VOLUME_MAX)) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "Pick a ring volume from 0 to %d.", APP_RING_VOLUME_MAX);
+        return send_msg(req, "400 Bad Request", false, msg);
     }
     if (v && (!num || m != (double)(int)m || m < APP_CALL_MAX_MIN_LO || m > APP_CALL_MAX_MIN_HI)) {
         char e[80];
@@ -895,6 +1160,12 @@ static esp_err_t h_settings(httpd_req_t *req)
             return send_msg(req, "500 Internal Server Error", false, "Could not save. Try again.");
         }
         ESP_LOGI(TAG, "emergency override set to %d presses (0 = off) from the web page", (int)et);
+    }
+    if (rv) {
+        if (config_set_ring_volume((unsigned)vol) != ESP_OK) {
+            return send_msg(req, "500 Internal Server Error", false, "Could not save. Try again.");
+        }
+        ESP_LOGI(TAG, "ring volume set to %d from the web page", (int)vol);
     }
     return send_msg(req, "200 OK", true, "Saved.");
 }
@@ -1015,6 +1286,28 @@ static esp_err_t h_prompt_sample(httpd_req_t *req)
     return send_msg(req, "200 OK", true, "Playing on the handset.");
 }
 
+/* POST /api/ringer/test {}: ring the ringer speaker for about 3 s at the
+ * saved volume. Not during a call (an incoming call rings it anyway), and
+ * only with a ringer pin set. */
+static esp_err_t h_ringer_test(httpd_req_t *req)
+{
+    if (!post_ok(req)) {
+        return ESP_OK;
+    }
+    if (config_ringer_gpio() < 0) {
+        return send_msg(req, "409 Conflict", false, "Pick a ringer pin under Buttons and lights first.");
+    }
+    if (sip_call_state() != CALL_IDLE) {
+        return send_msg(req, "409 Conflict", false, "The phone is busy. Try again when it is idle.");
+    }
+    ESP_LOGI(TAG, "test ring from the web page");
+    ringer_test(3000);
+    if (config_ring_volume() == 0) {
+        return send_msg(req, "200 OK", true, "The ring volume is 0, so the speaker stays quiet. Turn it up and press Save.");
+    }
+    return send_msg(req, "200 OK", true, "Ringing the speaker for 3 seconds.");
+}
+
 /*
  * POST /api/bedtime {enabled, start, end, tz, tz_name}: the nightly bedtime
  * window ("HH:MM" or minutes, home time) and the home time zone. Device
@@ -1056,9 +1349,10 @@ static esp_err_t h_bedtime(httpd_req_t *req)
 }
 
 /*
- * POST /api/pins {buttons: [{button, lamp}, ...]}: which GPIO is button i and
- * its light (lamp -1 or null = no light), 1..CFG_MAX_CONTACTS buttons in
- * order. Every pin must be in APP_ASSIGNABLE_GPIOS and used once (400
+ * POST /api/pins {buttons: [{button, lamp}, ...], ringer}: which GPIO is
+ * button i and its light (lamp -1 or null = no light), 1..CFG_MAX_CONTACTS
+ * buttons in order, and the ringer speaker (-1 or null = none; left out =
+ * keep the saved one, so older pages do not drop it). Every pin must be in APP_ASSIGNABLE_GPIOS and used once (400
  * otherwise). Removing a button whose slot still has a number is refused
  * (409): clear the number and Save first, so Twilio's ALLOWED list never
  * holds a number no button can call. Device only, no token; the button task
@@ -1080,6 +1374,15 @@ static esp_err_t h_pins(httpd_req_t *req)
     memset(&p, 0, sizeof(p));
     memset(p.button, -1, sizeof(p.button));
     memset(p.lamp, -1, sizeof(p.lamp));
+    const cJSON *rgr = cJSON_GetObjectItem(j, "ringer");
+    if (!rgr) {
+        p.ringer = (int8_t)config_ringer_gpio();
+    } else if (cJSON_IsNull(rgr)) {
+        p.ringer = -1;
+    } else {
+        const int rv = cJSON_IsNumber(rgr) ? rgr->valueint : -2;
+        p.ringer = (int8_t)(rv >= -1 && rv < 64 ? rv : -2); /* -2 fails validation */
+    }
     const cJSON *arr = cJSON_GetObjectItem(j, "buttons");
     bool bad = !cJSON_IsArray(arr) || cJSON_GetArraySize(arr) < 1 || cJSON_GetArraySize(arr) > CFG_MAX_CONTACTS;
     const cJSON *it;
@@ -1120,7 +1423,8 @@ static esp_err_t h_pins(httpd_req_t *req)
     if (e != ESP_OK) {
         return send_msg(req, "500 Internal Server Error", false, "Could not save. Try again.");
     }
-    ESP_LOGI(TAG, "pins saved from the web page: %u button%s", p.count, p.count == 1 ? "" : "s");
+    ESP_LOGI(TAG, "pins saved from the web page: %u button%s, ringer %d", p.count, p.count == 1 ? "" : "s",
+             p.ringer);
     return send_msg(req, "200 OK", true, "Saved. The buttons and lights work on their new pins now.");
 }
 
@@ -1147,6 +1451,9 @@ static esp_err_t h_call(httpd_req_t *req)
     }
     if (!wifi_is_connected() || !config_is_provisioned() || twilio_provision_running()) {
         return send_msg(req, "409 Conflict", false, "The phone is not ready to call yet.");
+    }
+    if (sip_call_state() == CALL_INCOMING) {
+        return send_msg(req, "409 Conflict", false, "Someone is calling the phone right now.");
     }
     if (sip_call_state() != CALL_IDLE) {
         return send_msg(req, "409 Conflict", false, "A call is already in progress.");
@@ -1295,6 +1602,7 @@ static esp_err_t h_secret_test(httpd_req_t *req)
     return send_msg(req, "202 Accepted", true, "Sending a test email...");
 }
 
+/* POST /api/hangup {}: hang up a call, or decline one that is ringing here. */
 static esp_err_t h_hangup(httpd_req_t *req)
 {
     if (!post_ok(req)) {
@@ -1549,7 +1857,7 @@ void setup_server_start(void)
     cfg.server_port = APP_HTTP_PORT;
     cfg.stack_size = APP_HTTP_STACK;
     cfg.max_open_sockets = 5;
-    cfg.max_uri_handlers = 19; /* 18 registered */
+    cfg.max_uri_handlers = 20; /* 19 registered */
     cfg.lru_purge_enable = true;
     cfg.core_id = 0;
     httpd_handle_t srv = NULL;
@@ -1566,6 +1874,7 @@ void setup_server_start(void)
         {.uri = "/api/settings", .method = HTTP_POST, .handler = h_settings},
         {.uri = "/api/prompt/sample", .method = HTTP_POST, .handler = h_prompt_sample},
         {.uri = "/api/handset", .method = HTTP_POST, .handler = h_handset},
+        {.uri = "/api/ringer/test", .method = HTTP_POST, .handler = h_ringer_test},
         {.uri = "/api/bedtime", .method = HTTP_POST, .handler = h_bedtime},
         {.uri = "/api/pins", .method = HTTP_POST, .handler = h_pins},
         {.uri = "/api/secret", .method = HTTP_POST, .handler = h_secret},
@@ -1578,7 +1887,7 @@ void setup_server_start(void)
         {.uri = "/api/wifi/add", .method = HTTP_POST, .handler = h_wifi_add},
         {.uri = "/api/wifi/remove", .method = HTTP_POST, .handler = h_wifi_remove},
     };
-    _Static_assert(sizeof(uris) / sizeof(uris[0]) <= 19, "raise max_uri_handlers");
+    _Static_assert(sizeof(uris) / sizeof(uris[0]) <= 20, "raise max_uri_handlers");
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         esp_err_t e = httpd_register_uri_handler(srv, &uris[i]);
         if (e != ESP_OK) {

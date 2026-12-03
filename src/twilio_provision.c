@@ -4,29 +4,42 @@
  *
  *   1. GET  Accounts/{SID}.json                      verify SID + token
  *   2. GET  IncomingPhoneNumbers.json                first number with voice = caller ID
+ *      (its sid and current voice URL are kept for step 6b)
  *   3. SIP credential list "kid-phone", credential "kidphone-<last 3 MAC bytes>"
  *      with a fresh random password (an existing credential's password cannot
  *      be read back, so it is updated on every run). Credentials named
  *      "handset1*" (older firmware) are deleted from that list; other
  *      kidphone-* credentials belong to other phones and are kept.
  *   4. SIP domain friendly name "kid-phone" (else kidphone-<6 hex>.sip.twilio.com),
- *      credential list mapped for call authentication (Auth/Calls). Warns if
- *      another list mapped on the domain holds the same username (Twilio may
- *      then check the wrong password and answer 403).
+ *      credential list mapped for call authentication (Auth/Calls) and for
+ *      registrations (Auth/Registrations, so the phone can REGISTER and be
+ *      reached for incoming calls). Warns if another list mapped on the
+ *      domain holds the same username (Twilio may then check the wrong
+ *      password and answer 403).
  *   5. Serverless service "kid-phone", environment "prod", function "voice"
  *      and assets "no-answer" and "no-answer-<lang>" (ca, es, fr, it, nl, de,
  *      vi, pt-br): upload twilio/voice.js (embedded at build time) as /voice
  *      (protected) and twilio/no_answer*.wav as /no-answer.wav,
  *      /no-answer-<lang>.wav (public, the "They didn't answer the phone." clip
  *      voice.js plays, in the language the phone's INVITE names), build
- *      them all into one build, wait for it, set CALLER_ID and ALLOWED,
- *      deploy, record APP_TW_PROGRAM_VERSION in NVS
- *   6. SIP domain VoiceUrl = https://<environment domain>/voice
+ *      them all into one build, wait for it, set CALLER_ID, ALLOWED,
+ *      INCOMING, INCOMING_EXTRA, CALLER_CODE, SIP_USER, SIP_DOMAIN and
+ *      PHONE_KEY (a fresh
+ *      random key the phone also keeps, NVS phone_key: incoming INVITEs
+ *      must carry it), deploy, record APP_TW_PROGRAM_VERSION and the key in
+ *      NVS
+ *   6. SIP domain VoiceUrl = https://<environment domain>/voice, SipRegistration = true
+ *  6b. Twilio number VoiceUrl = the same, so a call to the number reaches the
+ *      call program (incoming calls), unless the number already answers calls
+ *      for something else (a voice URL that is neither ours nor Twilio's demo
+ *      URL, or a TwiML app or trunk): then it is left alone with a
+ *      "Warning:" step. Never fails the setup; the outcome is saved (tw_in).
  *   7. Save SIP domain/user/password, caller ID and contacts to NVS
  *
  *   Saved early so a run that stops later cannot leave the phone out of step
  *   with Twilio: the SIP login right after Twilio accepts the new password
- *   (step 3), the contacts right after the deployment that sets ALLOWED
+ *   (step 3), the contacts, the extra incoming numbers and the caller code
+ *   right after the deployment that sets ALLOWED, INCOMING and CALLER_CODE
  *   (step 5). Every create is looked up first and never repeated blindly
  *   (create_unique), so a rerun after any failure reuses what exists.
  *
@@ -37,9 +50,13 @@
  *      environment sids go to NVS. A failure here is a warning only: number
  *      changes then ask for the Auth Token as before.
  *
- * Numbers-only run (contacts changed on an already set up phone): 1, find the
+ * Numbers-only run (contacts, incoming ticks, extra incoming numbers or the
+ * caller code changed on an already set up phone): 1, find the
  * service and environment, copy the environment's live build into a new
- * build (same function and asset versions), set ALLOWED, deploy the copy,
+ * build (same function and asset versions), set ALLOWED, INCOMING,
+ * INCOMING_EXTRA and CALLER_CODE, deploy the copy (variables belong to the environment, not
+ * the build, so CALLER_ID, SIP_USER, SIP_DOMAIN and PHONE_KEY stay as the
+ * last full run set them and the phone's stored key keeps matching),
  * save the contacts, replace the key. Falls back to the full run if anything
  * is missing. Twilio refuses to redeploy the live build itself (409, error
  * 20409). The copy keeps the no-answer clip (and keeps whatever older
@@ -47,8 +64,10 @@
  * see APP_TW_PROGRAM_VERSION).
  *
  * Key run (contacts changed, key stored, no token): GET the stored
- * environment for its build, copy it, set ALLOWED, deploy, save the
- * contacts. If Twilio answers 401 / 403 / 404 (key revoked, service gone, a
+ * environment for its build, copy it, set ALLOWED, INCOMING,
+ * INCOMING_EXTRA and CALLER_CODE (the key's variables/list, create and
+ * update cover them), deploy, save the contacts, extra numbers and code. The key cannot touch the
+ * phone number or the SIP domain: only a full run routes the number. If Twilio answers 401 / 403 / 404 (key revoked, service gone, a
  * key from before 0.7.2 without builds permissions) the run fails with
  * needs_token set, the stored secret is dropped and the page asks for the
  * Auth Token; that token run makes a new key with the current policy.
@@ -154,7 +173,9 @@ static const tw_asset_t k_assets[] = {
  * ------------------------------------------------------------------------- */
 
 #define MAX_STEPS 24
-#define STEP_LEN  120
+/* Long enough for the longest warning (the number already used elsewhere,
+ * a duplicate login) without cutting it off. */
+#define STEP_LEN  192
 
 typedef enum { ST_IDLE, ST_RUNNING, ST_DONE, ST_FAILED } run_state_t;
 
@@ -225,14 +246,21 @@ typedef struct {
     char sid[40];
     char auth[160];            /* "Basic base64(sid:token)" or base64(key sid:key secret) */
     cfg_contact_t contacts[CFG_MAX_CONTACTS];
+    cfg_incoming_extra_t extra[CFG_MAX_INCOMING_EXTRA]; /* numbers with no button that may call in */
+    int n_extra;
+    char caller_code[CFG_CALLER_CODE_MAX + 1]; /* CALLER_CODE, "" = none (never logged) */
     bool numbers_only;
     bool with_key;             /* auth is the stored restricted key, not the token */
     char sip_user[33];
 
     char caller_id[20];
+    char num_sid[40];          /* the caller ID's IncomingPhoneNumber (PN...) */
+    char num_voice_url[200];   /* its voice URL before this run */
+    bool num_elsewhere;        /* a TwiML app or trunk answers it: never ours to change */
     char cl_sid[40];
     char cr_sid[40];
     char sip_pass[33];
+    char phone_key[33];        /* PHONE_KEY: what incoming INVITEs must carry (full run only) */
     char sd_sid[40];
     char domain[96];
     char svc_sid[40];
@@ -256,7 +284,7 @@ typedef struct {
     int tw_code;
 
     char url[256];
-    char body[1024];           /* fits ALLOWED with every slot used, form-encoded */
+    char body[1024];           /* fits ALLOWED (or INCOMING) with every slot used, form-encoded */
 } prov_t;
 
 /* Thrown by a failing step: user-facing message + hint. */
@@ -651,6 +679,14 @@ static bool step_number(prov_t *p)
         const cJSON *caps = cJSON_GetObjectItem(it, "capabilities");
         if (cJSON_IsTrue(cJSON_GetObjectItem(caps, "voice")) &&
             copy_field(it, "phone_number", p->caller_id, sizeof(p->caller_id))) {
+            /* Kept for step 6b: whether incoming calls may take over the
+             * number. A TwiML app or a trunk wins over voice_url in Twilio,
+             * so either one means the number is used for something else. */
+            copy_field(it, "sid", p->num_sid, sizeof(p->num_sid));
+            copy_field(it, "voice_url", p->num_voice_url, sizeof(p->num_voice_url));
+            char other[40];
+            p->num_elsewhere = copy_field(it, "voice_application_sid", other, sizeof(other)) ||
+                               copy_field(it, "trunk_sid", other, sizeof(other));
             step("Found your number ...%s", last4(p->caller_id));
             return true;
         }
@@ -845,6 +881,28 @@ static bool step_domain(prov_t *p)
             return fail_api(p, "Linking the login to the SIP domain");
         }
     }
+    /* The same list for registrations, so the phone can REGISTER and Twilio
+     * can reach it for incoming calls (step 6 turns registration on). Only
+     * incoming calls need it, so a failure is a warning: outgoing calls must
+     * never break over it. */
+    snprintf(p->url, sizeof(p->url),
+             API "%s/SIP/Domains/%s/Auth/Registrations/CredentialListMappings.json?PageSize=100", p->sid, p->sd_sid);
+    bool reg_ok = get(p, p->url);
+    if (reg_ok) {
+        mapped = p->resp && strstr(p->resp, p->cl_sid);
+        collect_other_lists(p);
+        if (!mapped) {
+            p->body[0] = '\0';
+            form_add(p->body, sizeof(p->body), "CredentialListSid", p->cl_sid);
+            snprintf(p->url, sizeof(p->url), API "%s/SIP/Domains/%s/Auth/Registrations/CredentialListMappings.json",
+                     p->sid, p->sd_sid);
+            reg_ok = create_unique(p, p->url, "sid", p->cl_sid, p->body) != NULL;
+        }
+    }
+    if (!reg_ok) {
+        step("Warning: could not let the phone sign in for incoming calls (HTTP %d). Calling out works; press Run "
+             "setup again to retry.", p->status);
+    }
     /* Lists mapped through the older (non Auth/Calls) mapping API count too. */
     snprintf(p->url, sizeof(p->url), API "%s/SIP/Domains/%s/CredentialListMappings.json", p->sid, p->sd_sid);
     if (get(p, p->url)) {
@@ -984,6 +1042,81 @@ static void allowed_list(const prov_t *p, char *out, size_t len)
     }
 }
 
+/* INCOMING: numbers of the contacts with incoming calls ticked, each once;
+ * at most CFG_MAX_CONTACTS numbers, the same bound as ALLOWED.
+ * INCOMING_EXTRA: the numbers with no button (CFG_MAX_INCOMING_EXTRA x 16
+ * characters). Two variables, since both in one could pass 450 characters.
+ * Twilio wants a value for every variable, so an empty list is "none",
+ * which voice.js ignores (not E.164). */
+#define INCOMING_EXTRA_MAX (CFG_MAX_INCOMING_EXTRA * 17)
+_Static_assert(INCOMING_EXTRA_MAX - 1 <= 450, "INCOMING_EXTRA could exceed Twilio's variable value limit");
+#define INCOMING_NONE "none"
+static void incoming_list(const prov_t *p, char *out, size_t len)
+{
+    out[0] = '\0';
+    for (int i = 0; i < CFG_MAX_CONTACTS; i++) {
+        const cfg_contact_t *c = &p->contacts[i];
+        if (!c->incoming || !c->number[0]) {
+            continue;
+        }
+        bool dup = false;
+        for (int j = 0; j < i && !dup; j++) {
+            dup = p->contacts[j].incoming && strcmp(p->contacts[j].number, c->number) == 0;
+        }
+        if (dup) {
+            continue;
+        }
+        if (out[0]) {
+            strlcat(out, ",", len);
+        }
+        strlcat(out, c->number, len);
+    }
+    if (!out[0]) {
+        strlcpy(out, INCOMING_NONE, len);
+    }
+}
+
+static void incoming_extra_list(const prov_t *p, char *out, size_t len)
+{
+    out[0] = '\0';
+    for (int i = 0; i < p->n_extra && i < CFG_MAX_INCOMING_EXTRA; i++) {
+        if (!p->extra[i].number[0]) {
+            continue;
+        }
+        if (out[0]) {
+            strlcat(out, ",", len);
+        }
+        strlcat(out, p->extra[i].number, len);
+    }
+    if (!out[0]) {
+        strlcpy(out, INCOMING_NONE, len);
+    }
+}
+
+/* Set ALLOWED, INCOMING, INCOMING_EXTRA and CALLER_CODE (a deployment
+ * makes them live). CALLER_CODE: the digits a listed caller types before
+ * the phone rings, "none" when there is no code. */
+static bool set_number_variables(prov_t *p)
+{
+    char allowed[ALLOWED_MAX];
+    char in[ALLOWED_MAX];
+    char extra[INCOMING_EXTRA_MAX];
+    allowed_list(p, allowed, sizeof(allowed));
+    incoming_list(p, in, sizeof(in));
+    incoming_extra_list(p, extra, sizeof(extra));
+    return set_variable(p, "ALLOWED", allowed) && set_variable(p, "INCOMING", in) &&
+           set_variable(p, "INCOMING_EXTRA", extra) &&
+           set_variable(p, "CALLER_CODE", p->caller_code[0] ? p->caller_code : INCOMING_NONE);
+}
+
+/* Contacts, the extra incoming numbers and the caller code, saved together
+ * once Twilio has them live. */
+static bool save_numbers(prov_t *p)
+{
+    return config_set_contacts(p->contacts) == ESP_OK && config_set_incoming_extra(p->extra, p->n_extra) == ESP_OK &&
+           config_set_caller_code(p->caller_code) == ESP_OK;
+}
+
 /* Wait for the build p->build_sid to finish. A 4xx while polling (key
  * without builds/read, build gone) ends the wait at once; transport errors
  * and 5xx are retried inside get() and then polled again until the timeout. */
@@ -1104,10 +1237,17 @@ static bool step_serverless(prov_t *p)
     }
     step("Build finished");
 
-    /* Environment variables: who may be called, and the number calls come from. */
-    char allowed[ALLOWED_MAX];
-    allowed_list(p, allowed, sizeof(allowed));
-    if (!set_variable(p, "CALLER_ID", p->caller_id) || !set_variable(p, "ALLOWED", allowed)) {
+    /* Environment variables: the number calls come from, who may be called
+     * and who may call in, where an incoming call is put through (the
+     * phone's registered login), and the key the phone checks on it. A
+     * fresh key every full run: one that leaked with an old build or log
+     * stops working, and a phone set up before the key existed gets one.
+     * Same generator as the SIP password (32 letters and digits, nothing
+     * that needs escaping in the <Sip> URI). */
+    gen_password(p->phone_key, sizeof(p->phone_key));
+    if (!set_variable(p, "CALLER_ID", p->caller_id) || !set_number_variables(p) ||
+        !set_variable(p, "SIP_USER", p->sip_user) || !set_variable(p, "SIP_DOMAIN", p->domain) ||
+        !set_variable(p, "PHONE_KEY", p->phone_key)) {
         return false;
     }
 
@@ -1118,7 +1258,10 @@ static bool step_serverless(prov_t *p)
     /* Twilio now allows exactly these numbers: keep the phone's buttons in
      * step even if the last step fails (an already set up phone would
      * otherwise call numbers Twilio no longer allows). */
-    if (config_set_contacts(p->contacts) != ESP_OK || config_set_call_program(APP_TW_PROGRAM_VERSION) != ESP_OK) {
+    /* The key too, at once: from this deployment on, incoming calls carry
+     * the new one. */
+    if (!save_numbers(p) || config_set_phone_key(p->phone_key) != ESP_OK ||
+        config_set_call_program(APP_TW_PROGRAM_VERSION) != ESP_OK) {
         return fail(p, "Could not save the settings on the phone.", "Restart the phone and run setup again.");
     }
     step("Call program live at %s", p->env_domain);
@@ -1137,7 +1280,68 @@ static bool step_voice_url(prov_t *p)
     if (!post_form(p, p->url, p->body)) {
         return fail_api(p, "Setting the SIP domain voice URL");
     }
+    /* Lets the phone REGISTER, so Twilio knows where to put incoming calls
+     * through. Harmless while incoming calls are off (the phone only
+     * registers when someone may call it). A request of its own, so a
+     * refusal is only a warning and outgoing calls stay set up. */
+    p->body[0] = '\0';
+    form_add(p->body, sizeof(p->body), "SipRegistration", "true");
+    if (!post_form(p, p->url, p->body)) {
+        step("Warning: could not turn on sign-in for incoming calls on the SIP domain (HTTP %d). Calling out "
+             "works; press Run setup again to retry.", p->status);
+    }
     return true;
+}
+
+/* A voice URL incoming calls may take over: none, Twilio's demo answer that
+ * a newly bought number comes with, or the call program of a kid-phone
+ * service (this run's, or one from an earlier setup on the account). */
+static bool voice_url_is_free(const prov_t *p, const char *vurl)
+{
+    const char *u = p->num_voice_url;
+    if (!u[0] || strcmp(u, vurl) == 0) {
+        return true;
+    }
+    if (strncmp(u, "https://demo.twilio.com/", 24) == 0 || strncmp(u, "http://demo.twilio.com/", 23) == 0) {
+        return true;
+    }
+    return strncmp(u, "https://" APP_TW_NAME "-", strlen("https://" APP_TW_NAME "-")) == 0 &&
+           strstr(u, "-" APP_TW_ENV_NAME ".twil.io/voice") != NULL;
+}
+
+/* Point the Twilio number at the call program, so calls to it reach
+ * voice.js (which turns away everyone not in INCOMING / INCOMING_EXTRA).
+ * Never fails the setup: outgoing calls work either way. A number that
+ * already answers calls for something else is left alone with a warning. */
+static void step_number_route(prov_t *p)
+{
+    char vurl[160];
+    snprintf(vurl, sizeof(vurl), "https://%s/voice", p->env_domain);
+    bool routed = false;
+    if (!p->num_sid[0]) {
+        step("Warning: could not find your Twilio number's settings, so incoming calls were not set up. Press Run "
+             "setup again to retry.");
+    } else if (p->num_elsewhere || !voice_url_is_free(p, vurl)) {
+        step("Warning: your Twilio number ...%s already answers calls for something else, so the phone left it "
+             "alone. Incoming calls were not set up.", last4(p->caller_id));
+        ESP_LOGW(TAG, "number %s has another voice handler (%s): not changed", p->num_sid,
+                 p->num_elsewhere ? "TwiML app or trunk" : "voice URL");
+    } else if (strcmp(p->num_voice_url, vurl) == 0) {
+        routed = true;
+    } else {
+        step("Connecting your Twilio number to the phone (for incoming calls)...");
+        p->body[0] = '\0';
+        form_add(p->body, sizeof(p->body), "VoiceUrl", vurl);
+        form_add(p->body, sizeof(p->body), "VoiceMethod", "POST");
+        snprintf(p->url, sizeof(p->url), API "%.34s/IncomingPhoneNumbers/%.34s.json", p->sid, p->num_sid);
+        if (post_form(p, p->url, p->body)) {
+            routed = true;
+        } else {
+            step("Warning: could not connect your Twilio number to the phone (HTTP %d), so incoming calls were not "
+                 "set up. Press Run setup again to retry.", p->status);
+        }
+    }
+    config_set_number_routed(routed);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1267,10 +1471,17 @@ static void refresh_key(prov_t *p, bool replace)
  * the log shows what the phone will dial from now on. */
 static void step_buttons(const prov_t *p)
 {
+    int nin = 0;
     for (int i = 0; i < CFG_MAX_CONTACTS; i++) {
         if (p->contacts[i].number[0]) {
             step("Button %d (%.31s) calls ...%s", i + 1, p->contacts[i].name, last4(p->contacts[i].number));
+            nin += p->contacts[i].incoming;
         }
+    }
+    nin += p->n_extra;
+    if (nin) {
+        step("Incoming calls: %d number%s may call the phone%s", nin, nin == 1 ? "" : "s",
+             p->caller_code[0] ? ", after typing the code" : "");
     }
 }
 
@@ -1337,9 +1548,11 @@ static bool rebuild_live(prov_t *p)
     return wait_build(p);
 }
 
-/* Set ALLOWED from p->contacts and make it live (svc / env / build_sid set,
- * build_sid = the live build): copy the live build, set ALLOWED, deploy the
- * copy. The build comes first, so a key that may not build (made before
+/* Set ALLOWED, INCOMING, INCOMING_EXTRA and CALLER_CODE from p->contacts,
+ * p->extra and p->caller_code and make them live (svc / env / build_sid set, build_sid = the live
+ * build): copy the live build, set the variables, deploy the copy. A live
+ * build from before incoming calls ignores INCOMING (only a full run
+ * installs the new voice.js), which is harmless. The build comes first, so a key that may not build (made before
  * 0.7.2) fails before anything in Twilio changed. */
 static bool push_allowed(prov_t *p)
 {
@@ -1347,9 +1560,7 @@ static bool push_allowed(prov_t *p)
     if (!rebuild_live(p)) {
         return false;
     }
-    char allowed[ALLOWED_MAX];
-    allowed_list(p, allowed, sizeof(allowed));
-    if (!set_variable(p, "ALLOWED", allowed)) {
+    if (!set_number_variables(p)) {
         return false;
     }
     return deploy_build(p);
@@ -1389,7 +1600,7 @@ static int quick_numbers(prov_t *p)
     if (!push_allowed(p)) {
         return 0;
     }
-    if (config_set_contacts(p->contacts) != ESP_OK) {
+    if (!save_numbers(p)) {
         (void)fail(p, "Could not save the settings on the phone.", "Restart the phone and try again.");
         return 0;
     }
@@ -1430,7 +1641,8 @@ static bool key_unusable(prov_t *p, const char *what)
  * service and environment, no account check (the key cannot read it).
  * Every request here is inside KEY_POLICY: environments/read (GET the
  * environment), builds/read and builds/create (copy the live build, poll
- * it), variables/list, variables/update or create (ALLOWED) and
+ * it), variables/list, variables/update or create (ALLOWED, INCOMING,
+ * INCOMING_EXTRA, CALLER_CODE) and
  * deployments/create. Every failure logs its step and HTTP status. */
 static bool key_numbers(prov_t *p)
 {
@@ -1453,7 +1665,7 @@ static bool key_numbers(prov_t *p)
         }
         return false;
     }
-    if (config_set_contacts(p->contacts) != ESP_OK) {
+    if (!save_numbers(p)) {
         step("Failed: saving the numbers on the phone");
         ESP_LOGE(TAG, "key run failed at saving the contacts to NVS");
         return fail(p, "Could not save the settings on the phone.", "Restart the phone and try again.");
@@ -1467,6 +1679,9 @@ static bool full_setup(prov_t *p)
 {
     bool ok = step_verify(p) && step_number(p) && step_credentials(p) && step_domain(p) && step_serverless(p) &&
               step_voice_url(p);
+    if (ok) {
+        step_number_route(p);
+    }
     clear_resp(p);
     if (!ok) {
         return false;
@@ -1558,11 +1773,24 @@ static bool launch(prov_t *p)
     return true;
 }
 
+/* Copy the extra incoming numbers into the run (empty rows dropped). */
+static void copy_extra(prov_t *p, const cfg_incoming_extra_t *extra, int n_extra)
+{
+    p->n_extra = 0;
+    for (int i = 0; extra && i < n_extra && i < CFG_MAX_INCOMING_EXTRA; i++) {
+        if (extra[i].number[0] == '+') {
+            p->extra[p->n_extra++] = extra[i];
+        }
+    }
+}
+
 bool twilio_provision_start(const char *account_sid, const char *auth_token, const cfg_contact_t *contacts,
+                            const cfg_incoming_extra_t *extra, int n_extra, const char *caller_code,
                             bool numbers_only)
 {
     ensure_lock();
-    if (!contacts || !config_any_contact(contacts) || !account_sid || !auth_token) {
+    if (!contacts || !config_any_contact(contacts) || !account_sid || !auth_token || n_extra < 0 ||
+        n_extra > CFG_MAX_INCOMING_EXTRA || !config_caller_code_valid(caller_code)) {
         return false;
     }
     prov_t *p = begin_run();
@@ -1572,14 +1800,18 @@ bool twilio_provision_start(const char *account_sid, const char *auth_token, con
     strlcpy(p->sid, account_sid, sizeof(p->sid));
     set_basic_auth(p, account_sid, auth_token);
     memcpy(p->contacts, contacts, sizeof(p->contacts));
+    copy_extra(p, extra, n_extra);
+    strlcpy(p->caller_code, caller_code, sizeof(p->caller_code));
     p->numbers_only = numbers_only;
     return launch(p);
 }
 
-bool twilio_provision_start_with_key(const cfg_contact_t *contacts)
+bool twilio_provision_start_with_key(const cfg_contact_t *contacts, const cfg_incoming_extra_t *extra, int n_extra,
+                                     const char *caller_code)
 {
     ensure_lock();
-    if (!contacts || !config_any_contact(contacts) || !config_has_twilio_key()) {
+    if (!contacts || !config_any_contact(contacts) || !config_has_twilio_key() || n_extra < 0 ||
+        n_extra > CFG_MAX_INCOMING_EXTRA || !config_caller_code_valid(caller_code)) {
         return false;
     }
     prov_t *p = begin_run();
@@ -1600,6 +1832,8 @@ bool twilio_provision_start_with_key(const cfg_contact_t *contacts)
     config_wipe(c);
     free(c);
     memcpy(p->contacts, contacts, sizeof(p->contacts));
+    copy_extra(p, extra, n_extra);
+    strlcpy(p->caller_code, caller_code, sizeof(p->caller_code));
     p->numbers_only = true;
     p->with_key = true;
     return launch(p);
